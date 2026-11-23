@@ -1818,7 +1818,79 @@ async function seedExclusiveFile(
 
 const vaultFileLocks = new Map<string, Promise<void>>();
 
-async function withVaultFileLock<T>(
+/** How long an acquirer waits for the cross-process vault file lock. */
+const VAULT_FILE_LOCK_TIMEOUT_MS = 2000;
+/**
+ * Grace for a lock file with no parseable owner record (a pre-owner-record
+ * Minni build's empty lock, or a crash between create and write). Owner-record
+ * locks are NEVER broken on age — only when the owner process is dead.
+ */
+const VAULT_FILE_LOCK_UNOWNED_GRACE_MS = 5000;
+
+type VaultFileLockOwner = { pid: number; nonce: string; createdAt: number };
+
+function parseVaultFileLockOwner(raw: string): VaultFileLockOwner | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Partial<VaultFileLockOwner>;
+    if (
+      typeof parsed.pid === "number" &&
+      Number.isInteger(parsed.pid) &&
+      parsed.pid > 0 &&
+      typeof parsed.nonce === "string" &&
+      parsed.nonce.length > 0
+    ) {
+      return { pid: parsed.pid, nonce: parsed.nonce, createdAt: Number(parsed.createdAt) || 0 };
+    }
+  } catch {
+    // fall through: unparseable owner record
+  }
+  return undefined;
+}
+
+function vaultLockOwnerAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the pid exists but belongs to another user — still alive.
+    return !isErrno(error, "ESRCH");
+  }
+}
+
+/** Absolute path of the cross-process lock file guarding `filePath`. */
+export function vaultFileLockPath(filePath: string): string {
+  const key = path.resolve(filePath.replace(/^~(?=$|\/)/, os.homedir()));
+  const lockDigest = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  return path.join(os.tmpdir(), `minni-vlock-${lockDigest}.lock`);
+}
+
+/**
+ * Break a lock file whose owner we just inspected as stale. Atomic
+ * rename-to-tombstone, then verify the tombstone holds exactly the stale
+ * record we inspected; if another process replaced the lock in between, its
+ * fresh lock is put back (link fails rather than clobbering a newer one).
+ */
+async function breakStaleVaultFileLock(lockPath: string, inspected: string): Promise<void> {
+  const tombstone = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    await rename(lockPath, tombstone);
+  } catch {
+    return; // someone else broke or released it first
+  }
+  let moved: string | undefined;
+  try {
+    moved = await readFile(tombstone, "utf8");
+  } catch {
+    moved = undefined;
+  }
+  if (moved !== inspected) {
+    // Not the stale owner we judged — a fresh lock slipped in. Restore it.
+    await fs.promises.link(tombstone, lockPath).catch(() => {});
+  }
+  await unlink(tombstone).catch(() => {});
+}
+
+export async function withVaultFileLock<T>(
   filePath: string,
   fn: () => Promise<T>,
 ): Promise<T> {
@@ -1835,27 +1907,52 @@ async function withVaultFileLock<T>(
   vaultFileLocks.set(key, tail);
 
   await previous.catch(() => {});
-  const lockDigest = createHash("sha256").update(key).digest("hex").slice(0, 32);
-  const lockPath = path.join(os.tmpdir(), `minni-vlock-${lockDigest}.lock`);
+  const lockPath = vaultFileLockPath(filePath);
+  const ownerRecord = JSON.stringify({
+    pid: process.pid,
+    nonce: randomBytes(12).toString("hex"),
+    createdAt: Date.now(),
+  } satisfies VaultFileLockOwner);
   let acquiredDisk = false;
   try {
-    const deadline = Date.now() + 2000;
+    const deadline = Date.now() + VAULT_FILE_LOCK_TIMEOUT_MS;
     while (Date.now() < deadline) {
       try {
         const lfh = await open(lockPath, "wx", 0o600);
+        try {
+          await lfh.writeFile(ownerRecord, "utf8");
+        } catch (writeErr) {
+          await lfh.close().catch(() => {});
+          await unlink(lockPath).catch(() => {});
+          throw writeErr;
+        }
         await lfh.close();
         acquiredDisk = true;
         break;
       } catch (err) {
         if (!isErrno(err, "EEXIST")) break;
         try {
-          const lst = await stat(lockPath);
-          if (Date.now() - lst.mtimeMs > 5000) {
-            await unlink(lockPath).catch(() => {});
+          const raw = await readFile(lockPath, "utf8");
+          const owner = parseVaultFileLockOwner(raw);
+          let stale: boolean;
+          if (owner) {
+            // Same pid: in-process callers are serialized by vaultFileLocks,
+            // so a record carrying our pid is a crashed predecessor that
+            // reused it — stale once past the grace window.
+            stale =
+              owner.pid === process.pid
+                ? Date.now() - owner.createdAt > VAULT_FILE_LOCK_UNOWNED_GRACE_MS
+                : !vaultLockOwnerAlive(owner.pid);
+          } else {
+            const lst = await stat(lockPath);
+            stale = Date.now() - lst.mtimeMs > VAULT_FILE_LOCK_UNOWNED_GRACE_MS;
+          }
+          if (stale) {
+            await breakStaleVaultFileLock(lockPath, raw);
             continue;
           }
         } catch {
-          continue;
+          continue; // vanished between open and read: retry the create
         }
         await new Promise((r) => setTimeout(r, 5));
       }
@@ -1866,7 +1963,11 @@ async function withVaultFileLock<T>(
     return await fn();
   } finally {
     if (acquiredDisk) {
-      await unlink(lockPath).catch(() => {});
+      // Only remove the lock if it is still ours (never another holder's).
+      const onDisk = await readFile(lockPath, "utf8").catch(() => undefined);
+      if (onDisk === ownerRecord) {
+        await unlink(lockPath).catch(() => {});
+      }
     }
     releaseMem();
     if (vaultFileLocks.get(key) === tail) {
