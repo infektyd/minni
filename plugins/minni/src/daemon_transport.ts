@@ -31,6 +31,9 @@ import {
 } from "./vault.js";
 import type { VaultSearchResult } from "./vault.js";
 import { durabilityOf } from "./durability.js";
+// Runtime-only use (inside recallMemory), so the task.ts <-> daemon_transport.ts
+// module cycle is safe — same pattern as vault.ts importing this helper.
+import { filterSafeVaultResults } from "./task.js";
 import { readSessionHandle, sessionStateKey, vaultHandleForPath } from "./recall-state.js";
 
 export interface JsonResult<T = unknown> {
@@ -531,6 +534,8 @@ export interface TransportConfigLike {
   recallTimeoutMs?: number;
 }
 
+const RECALL_FALLBACK_OVERFETCH_MULTIPLIER = 3;
+
 export async function recallMemory(
   inputOrConfig: RecallMemoryInput | TransportConfigLike,
   requesterOrInput?: JsonRpcRequester | RecallMemoryInput,
@@ -590,13 +595,22 @@ export async function recallMemory(
       results: partitionRecallResultsNoiseLast(res.data.results),
     };
   } else if (!res.ok && effectiveVaultPath && isSharedGateUnavailable(res.error)) {
-    const vaultHits = await searchVaultNotes(
-      effectiveVaultPath,
-      input.query,
-      input.limit ?? 5,
-      undefined,
-      { rank: noiseLast ? "noise_last" : "legacy" },
-    );
+    // SEC-006: the offline fallback feeds the same model-facing surfaces as a
+    // daemon recall (minni_recall text, hook pointers, subagent briefs), so it
+    // must apply the same privacy gate. searchVaultNotes only drops `blocked`;
+    // `private`/`local-only` (authored or heuristic) must never leave here.
+    // Over-fetch, filter, THEN cap — capping first would let private notes
+    // crowd safe ones out of the window (mirrors server.ts minni_recall).
+    const fallbackCap = input.limit ?? 5;
+    const vaultHits = filterSafeVaultResults(
+      await searchVaultNotes(
+        effectiveVaultPath,
+        input.query,
+        fallbackCap * RECALL_FALLBACK_OVERFETCH_MULTIPLIER,
+        undefined,
+        { rank: noiseLast ? "noise_last" : "legacy" },
+      ),
+    ).slice(0, fallbackCap);
     return {
       ok: true,
       source: "vault-fallback",
