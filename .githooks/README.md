@@ -20,7 +20,7 @@ your global git config beyond this repository.
 | Hook | When | What it does |
 |---|---|---|
 | `pre-commit` | every commit | 1) public-boundary guard (blocks staged paths matching `.gitignore`/`.gitfilters`); 2) fast lint gate: `.venv` `ruff` (only if `src/minni/**/*.py` or `tests/**/*.py` staged) + `eslint` + `tsc --noEmit` (only if `plugins/minni/{src,tests}` staged). No full test run, so commits stay fast. |
-| `pre-push` | every push | Checks `.git/.proven-shas` for `HEAD`'s tree-SHA receipt (stamped by `make check` / `make attest` via `scripts/promote-proven.sh`); on a cache miss, runs `make check` — ruff + plugin eslint/typecheck/build/test + scoped engine pytest. The full gate before code leaves your machine. |
+| `pre-push` | every push | Checks `.git/.proven-shas` for `HEAD`'s tree-SHA receipt (stamped only by a passing `make check` / `make attest` gate run via `scripts/promote-proven.sh`; receipts without tier `fast`/`full` are rejected as `receipt-untrusted`); on a cache miss, runs `make check`, and refuses the push if `make` is missing — ruff + plugin eslint/typecheck/build/test + scoped engine pytest. The full gate before code leaves your machine. |
 
 ## Escape hatch
 

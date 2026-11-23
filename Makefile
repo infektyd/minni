@@ -11,7 +11,10 @@
 #   make build   - build the plugin (tsc)
 #   make test    - full engine pytest + plugin test suite (heavy)
 #   make check   - fast validation gate (lint + typecheck + plugin build/test
-#                  + scoped engine pytest); stamps .git/.proven-shas for pre-push
+#                  + scoped engine pytest), run through
+#                  scripts/promote-proven.sh --run-gate fast, which stamps
+#                  .git/.proven-shas (tier fast) only if the gate passed on a
+#                  clean tree that did not change during the run
 #   make attest  - full rootside attestation (check + smoke + check-versions + public boundary)
 #   make promote - verify proven tree-SHA receipt, push main to origin, and sync-root
 #   make smoke   - hermetic engine repro smoke (scripts/repro-smoke.sh)
@@ -36,8 +39,14 @@ SOCKET ?= $(HOME)/.minni/run/minnid.sock
 
 # Scoped engine pytest for `make check`: a fast, model-free core that exercises
 # daemon import, dispatch, status, learn/read, and the observability surface.
-# Override to widen, e.g. `make check CHECK_PYTEST="tests -q"` for the full suite.
-CHECK_PYTEST ?= tests/test_g01_numpy_env.py tests/test_obs.py tests/test_pr11_observability.py tests/test_minni_cli.py tests/test_worktree_import_resolution.py tests/test_promote_proven.py tests/test_python_version_gate.py tests/test_diagnose_legacy_aliases_uri.py tests/test_harness_envelope_parity.py tests/test_durability_parity.py tests/test_read_recent_learning_ids.py tests/test_recent_learnings_durability.py tests/test_recall_replay_private_root.py tests/test_recall_replay_corpus.py tests/test_recall_replay_harness.py tests/test_recall_replay_miner.py -q
+# FAST_GATE_PYTEST is the stamped fast gate's fixed scope. Override CHECK_PYTEST
+# to widen or narrow a one-off run, e.g. `make check CHECK_PYTEST="tests -q"`;
+# such a run executes the same body but never stamps a receipt.
+FAST_GATE_PYTEST := tests/test_g01_numpy_env.py tests/test_obs.py tests/test_pr11_observability.py tests/test_minni_cli.py tests/test_worktree_import_resolution.py tests/test_promote_proven.py tests/test_python_version_gate.py tests/test_diagnose_legacy_aliases_uri.py tests/test_harness_envelope_parity.py tests/test_durability_parity.py tests/test_read_recent_learning_ids.py tests/test_recent_learnings_durability.py tests/test_recall_replay_private_root.py tests/test_recall_replay_corpus.py tests/test_recall_replay_harness.py tests/test_recall_replay_miner.py -q
+CHECK_PYTEST ?= $(FAST_GATE_PYTEST)
+# What the gate-fast body runs; plain `=` so an environment variable cannot
+# narrow it (promote-proven.sh clears inherited command-line overrides).
+GATE_PYTEST = $(FAST_GATE_PYTEST)
 
 .DEFAULT_GOAL := help
 
@@ -162,12 +171,25 @@ coverage-engine:
 # ── Validation gate ────────────────────────────────────────────────────────
 # Fast, deterministic gate suitable for pre-push / CI. Runs both surfaces'
 # static gates plus a scoped engine pytest (not the full model-loading suite).
-.PHONY: check
-check: lint typecheck build
+.PHONY: check gate-fast gate-fast-scope
+ifeq ($(strip $(CHECK_PYTEST)),$(strip $(FAST_GATE_PYTEST)))
+check:
+	@bash scripts/promote-proven.sh --run-gate fast
+else
+check:
+	@$(MAKE) --no-print-directory gate-fast GATE_PYTEST='$(CHECK_PYTEST)'
+	@echo "[check] custom CHECK_PYTEST scope — no receipt stamped."
+endif
+
+# The fast gate body. Run it via `make check`; on its own it never stamps.
+gate-fast: lint typecheck build
 	@bash scripts/check-public-content.sh
 	cd $(PLUGIN_DIR) && npm test
-	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(CHECK_PYTEST)
-	@bash scripts/promote-proven.sh --stamp-only make-check
+	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(GATE_PYTEST)
+
+# One-line scope of the fast gate, quoted in promotion PR bodies.
+gate-fast-scope:
+	@echo "lint, typecheck, build, content scan, plugin suite, engine subset $(words $(filter tests/%,$(FAST_GATE_PYTEST))) files; full engine suite not run"
 
 .PHONY: attest promote
 attest:

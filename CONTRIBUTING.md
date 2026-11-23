@@ -26,7 +26,7 @@ do and the `MINNI_SKIP_HOOKS` escape hatch.
 ## The commands you'll actually run
 
 ```bash
-make check    # fast gate: lint + typecheck + public content scan + plugin build/test + scoped engine pytest (stamps .git/.proven-shas)
+make check    # fast gate: lint + typecheck + public content scan + plugin build/test + scoped engine pytest (stamps .git/.proven-shas on a clean pass)
 make attest   # full rootside attestation: make check + make smoke + check-versions --repo-only + check-public-boundary.sh
 make promote  # verify HEAD's tree-SHA in .git/.proven-shas, push main to origin, and sync-root
 make test     # full suites (engine pytest + plugin test, including e2e_real_minnid.test.mjs) — heavier, loads embedding/FAISS models
@@ -46,14 +46,17 @@ push. The receipt fast path keeps only the path check
 (`scripts/check-public-boundary.sh`). It is defence in depth on top of the
 local commit hook.
 
-`make check` is the fast validation gate and stamps `HEAD`'s tree-SHA into
-`.git/.proven-shas` via `scripts/promote-proven.sh`. The `.githooks/pre-push`
-hook verifies that receipt before pushing `main` (and runs `make check`
-automatically on cache miss). `make attest` runs the full local verification
-suite (`make check` + `make smoke` + `check_versions.py --repo-only` +
-`scripts/check-public-boundary.sh`) and stamps a `full-attest` receipt;
-`make promote` verifies that receipt, pushes `main` to `origin`, and runs
-`make sync-root`. `make test` runs the full engine and plugin suites (including
+`make check` is the fast validation gate. It runs the gate body
+(`make gate-fast`) through `scripts/promote-proven.sh --run-gate fast`, which
+stamps `HEAD`'s tree-SHA into `.git/.proven-shas` with tier `fast` only when the
+gate passed on a clean tree that did not change during the run (a one-off
+`CHECK_PYTEST=...` override never stamps). There is no hand-stamping mode. The
+`.githooks/pre-push` hook accepts only `fast`/`full` receipts (anything else is
+reported as `receipt-untrusted`), runs `make check` on a miss, and refuses the
+push if `make` is missing. `make attest` runs the same gate via
+`scripts/promote-proven.sh --attest` and stamps it; `make promote` verifies the
+receipt, pushes `main` to `origin`, and states the receipt's real scope in the
+PR body. `make test` runs the full engine and plugin suites (including
 the zero-mock Unix socket E2E gate `plugins/minni/tests/e2e_real_minnid.test.mjs`)
 and is slower. `make smoke` runs the daemon in an isolated `MINNI_HOME` and
 asserts no pollution of your real `~/.minni`.

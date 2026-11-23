@@ -5,7 +5,10 @@
 #   --attest | --prove          Run rootside attestation pipeline on HEAD and write .git/.proven-shas receipt
 #   --check-receipt             Verify clean tree, hygiene guards, and fresh (<PROVEN_TTL_SECONDS) receipt for HEAD^{tree}
 #   --verify-receipt            Alias for --check-receipt
-#   --stamp-only [gate_name]    Internal helper: atomically stamp HEAD^{tree} if working tree is clean (no-op exit 0 if dirty)
+#   --run-gate fast             Run the repo's fast gate body (`make gate-fast`) and stamp HEAD^{tree} with
+#                               tier `fast` ONLY if it exits 0 on a tree that was clean and unchanged
+#                               before and after (this is what `make check` calls). Receipts can only
+#                               come from a real gate run; there is no hand-stamping mode.
 #   --dry-run                   Run Step (a) rootside verification/attestation and print exact Step (b)-(d) commands
 #   --promote (or no flag)      Execute full 4-step rootside-proven promotion to remote base branch
 #
@@ -18,7 +21,7 @@ set -euo pipefail
 
 MODE="promote"
 FORCE_GATE=0
-STAMP_GATE="manual"
+RUN_GATE_TIER=""
 TARGET_TREE=""
 
 while [ $# -gt 0 ]; do
@@ -31,18 +34,14 @@ while [ $# -gt 0 ]; do
       MODE="check-receipt"
       shift
       ;;
-    --stamp-only)
-      MODE="stamp-only"
-      if [ $# -ge 2 ] && [[ "${2:-}" != --* ]]; then
-        STAMP_GATE="$2"
-        shift 2
-      else
-        shift
-      fi
+    --run-gate)
+      MODE="run-gate"
+      RUN_GATE_TIER="${2:?--run-gate requires a tier (fast)}"
+      shift 2
       ;;
-    --stamp-only=*)
-      MODE="stamp-only"
-      STAMP_GATE="${1#*=}"
+    --run-gate=*)
+      MODE="run-gate"
+      RUN_GATE_TIER="${1#*=}"
       shift
       ;;
     --dry-run)
@@ -66,7 +65,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     --help|-h)
-      sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -139,6 +138,30 @@ write_receipt_atomic() {
   mv -f "$tmp_receipt" "$receipt_file"
 }
 
+# Only receipts written by a real gate run carry one of these tiers.
+is_trusted_tier() {
+  case "${1:-}" in
+    fast|full) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+has_make_target() {
+  [ -f "Makefile" ] && grep -qE "^${1}:" Makefile
+}
+
+# Run a gate command with Git's repo-local env and inherited make variable
+# overrides cleared, so the gate that runs is the one the Makefile defines.
+run_gate_cmd() {
+  (
+    while IFS= read -r git_local_var; do
+      unset "$git_local_var"
+    done < <(git rev-parse --local-env-vars)
+    unset MAKEFLAGS MFLAGS MAKEOVERRIDES
+    eval "$1"
+  )
+}
+
 find_fresh_receipt() {
   local target_tree="$1"
   local now_ts
@@ -159,6 +182,11 @@ find_fresh_receipt() {
   done < "$receipt_file"
 
   [ -n "$matched_tree" ] || return 1
+
+  if ! is_trusted_tier "$matched_gate"; then
+    echo "[promote-proven] receipt-untrusted: receipt for tree ${matched_tree} has tier '${matched_gate}' (only fast/full come from a real gate run); run make check" >&2
+    return 1
+  fi
 
   if ! [[ "$matched_ts" =~ ^[0-9]+$ ]]; then
     return 1
@@ -250,49 +278,70 @@ detect_and_run_gate() {
 
   if [ -n "${PROMOTE_VERIFY_CMD:-}" ]; then
     gate_cmd="$PROMOTE_VERIFY_CMD"
-    gate_label="custom-verify-cmd"
+    gate_label="custom"
   elif [ -x "Tools/Scripts/local_merge_gate.sh" ]; then
     gate_cmd="Tools/Scripts/local_merge_gate.sh --strict"
-    gate_label="local-merge-gate-strict"
-  elif [ -f "Makefile" ] && grep -qE '^check:' Makefile; then
+    gate_label="full"
+  elif has_make_target gate-fast; then
+    gate_cmd="make gate-fast"
+    gate_label="fast"
+  elif has_make_target check; then
     gate_cmd="make check"
-    gate_label="make-check"
+    gate_label="fast"
   elif [ -f "Package.swift" ]; then
     gate_cmd="swift test"
-    gate_label="swift-test"
+    gate_label="full"
   elif [ -f "pyproject.toml" ] || [ -d "tests" ]; then
     if [ -x ".venv/bin/python" ]; then
       gate_cmd=".venv/bin/python -m pytest -q"
     else
       gate_cmd="pytest -q"
     fi
-    gate_label="pytest"
+    gate_label="full"
   else
     echo "[promote-proven] ERROR: could not auto-detect verification gate (set PROMOTE_VERIFY_CMD)." >&2
     exit 1
   fi
 
   echo "[promote-proven] Executing authoritative rootside gate (${gate_label}): ${gate_cmd}" >&2
-  (
-    while IFS= read -r git_local_var; do
-      unset "$git_local_var"
-    done < <(git rev-parse --local-env-vars)
-    eval "$gate_cmd"
-  )
+  run_gate_cmd "$gate_cmd"
   LAST_GATE_LABEL="$gate_label"
 }
 
-# ── Mode: --stamp-only ──────────────────────────────────────────────────────
-if [ "$MODE" = "stamp-only" ]; then
-  check_not_symlink
-  if ! is_working_tree_clean; then
-    # Silently exit 0 so TDD runs on dirty working trees never fail or poison .proven-shas
-    exit 0
+# ── Mode: --run-gate fast ───────────────────────────────────────────────────
+# The only way `make check` stamps a receipt: run the gate body here, and stamp
+# tier `fast` only when it passed on a clean tree that did not change under it.
+if [ "$MODE" = "run-gate" ]; then
+  if [ "$RUN_GATE_TIER" != "fast" ]; then
+    echo "[promote-proven] ERROR: --run-gate supports only 'fast' (got '${RUN_GATE_TIER}')." >&2
+    exit 2
   fi
-  tree_sha="$(git rev-parse "HEAD^{tree}")"
-  commit_sha="$(git rev-parse HEAD)"
-  write_receipt_atomic "$tree_sha" "$commit_sha" "$STAMP_GATE"
-  echo "[promote-proven] Stamped rootside receipt for tree ${tree_sha} (commit ${commit_sha:0:8}, gate=${STAMP_GATE})."
+  if ! has_make_target gate-fast; then
+    echo "[promote-proven] ERROR: --run-gate fast needs a 'gate-fast' target in the Makefile." >&2
+    exit 2
+  fi
+  check_not_symlink
+  pre_clean=0
+  is_working_tree_clean && pre_clean=1
+  pre_tree="$(git rev-parse "HEAD^{tree}")"
+  pre_commit="$(git rev-parse HEAD)"
+
+  set +e
+  run_gate_cmd "make gate-fast"
+  gate_rc=$?
+  set -e
+  if [ "$gate_rc" -ne 0 ]; then
+    echo "[promote-proven] fast gate FAILED (exit ${gate_rc}); no receipt stamped." >&2
+    exit "$gate_rc"
+  fi
+
+  post_tree="$(git rev-parse "HEAD^{tree}")"
+  if [ "$pre_clean" -eq 1 ] && is_working_tree_clean && [ "$pre_tree" = "$post_tree" ]; then
+    write_receipt_atomic "$pre_tree" "$pre_commit" "fast"
+    echo "[promote-proven] fast gate passed; stamped receipt for tree ${pre_tree} (commit ${pre_commit:0:8}, tier=fast)."
+  else
+    echo "[promote-proven] fast gate passed, but the working tree was dirty or changed during the run; no receipt stamped."
+  fi
   exit 0
 fi
 
@@ -327,6 +376,7 @@ short_sha="$(git rev-parse --short HEAD)"
 if [ "$FORCE_GATE" -eq 0 ] && receipt_info="$(find_fresh_receipt "$tree_sha")"; then
   IFS=' ' read -r r_tree r_commit r_ts r_gate r_age <<< "$receipt_info"
   echo "[promote-proven] Step (a): Fresh rootside receipt verified for tree ${r_tree} (commit ${r_commit:0:8}, age ${r_age}s, gate=${r_gate})."
+  receipt_tier="$r_gate"
 else
   LAST_GATE_LABEL="gate"
   detect_and_run_gate
@@ -335,6 +385,7 @@ else
   commit_sha="$(git rev-parse HEAD)"
   write_receipt_atomic "$tree_sha" "$commit_sha" "$LAST_GATE_LABEL"
   echo "[promote-proven] Step (a): Attested and stamped receipt for tree ${tree_sha} (commit ${commit_sha:0:8}, gate=${LAST_GATE_LABEL})."
+  receipt_tier="$LAST_GATE_LABEL"
 fi
 
 if [ "$MODE" = "attest" ]; then
@@ -344,11 +395,22 @@ fi
 promo_branch="promote/${short_sha}"
 promo_ref="refs/heads/${promo_branch}"
 pr_title="chore(promote): fast-pass proven ${BASE_BRANCH} ${short_sha} (tree ${tree_sha:0:12})"
+if [ "$receipt_tier" = "fast" ]; then
+  receipt_scope=""
+  if has_make_target gate-fast-scope; then
+    receipt_scope="$(run_gate_cmd "make -s --no-print-directory gate-fast-scope" 2>/dev/null || true)"
+  fi
+  receipt_scope="${receipt_scope:-repo fast gate only; full suite not run}"
+elif [ "$receipt_tier" = "full" ]; then
+  receipt_scope="full verification gate"
+else
+  receipt_scope="custom PROMOTE_VERIFY_CMD (scope not known to this script)"
+fi
 pr_body="Automated rootside-proven fast-pass promotion.
 
 - **Commit**: \`${commit_sha}\`
 - **Tree SHA**: \`${tree_sha}\`
-- **Rootside Receipt**: Verified clean in \`.git/.proven-shas\` (TTL=${PROVEN_TTL_SECONDS}s)"
+- **Rootside receipt (${receipt_tier})**: ${receipt_scope} (TTL=${PROVEN_TTL_SECONDS}s)"
 
 if [ "$MODE" = "dry-run" ]; then
   echo "[promote-proven] DRY-RUN — Step (a) passed. Would execute Steps (b)-(d):"
@@ -356,6 +418,7 @@ if [ "$MODE" = "dry-run" ]; then
   echo "    git push ${REMOTE} HEAD:${promo_ref} --force-with-lease"
   echo "  Step (c) [Fast-Pass PR & Auto-Merge]:"
   echo "    gh pr create --base ${BASE_BRANCH} --head ${promo_branch} --title \"${pr_title}\" --body <proven-receipt-body>"
+  printf '%s\n' "$pr_body" | sed 's/^/    | /'
   echo "    # If RELAY_APPROVE_TOKEN or Keychain 'minni-relay-approve-token' is available:"
   echo '    GH_TOKEN="$RELAY_APPROVE_TOKEN" gh pr review <pr_num> --approve'
   echo "    gh pr merge <pr_num> --auto --merge --delete-branch"

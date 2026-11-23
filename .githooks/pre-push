@@ -63,14 +63,25 @@ check_tree_receipt_age() {
   local target_tree="$1"
   [ -f "$receipt_file" ] || return 1
   [ ! -L "$receipt_file" ] || return 1
-  local now_ts matched_ts=""
+  local now_ts matched_ts="" matched_tier="" matched=0
   now_ts="$(date +%s)"
-  while IFS=' ' read -r r_tree _r_commit r_ts _r_gate _rest; do
+  while IFS=' ' read -r r_tree _r_commit r_ts r_gate _rest; do
     [ -n "${r_tree:-}" ] || continue
     if [ "$r_tree" = "$target_tree" ]; then
+      matched=1
       matched_ts="${r_ts:-}"
+      matched_tier="${r_gate:-}"
     fi
   done < "$receipt_file"
+  [ "$matched" -eq 1 ] || return 1
+  # Only a real gate run (make check / promote --attest) writes tier fast/full.
+  case "$matched_tier" in
+    fast|full) ;;
+    *)
+      echo "[pre-push] receipt-untrusted: receipt for tree ${target_tree} has tier '${matched_tier}' (not fast/full); run make check" >&2
+      return 1
+      ;;
+  esac
   [[ "$matched_ts" =~ ^[0-9]+$ ]] || return 1
   local age=$(( now_ts - matched_ts ))
   if [ "$age" -ge 0 ] && [ "$age" -lt "$ttl" ]; then
@@ -117,8 +128,8 @@ if [ "${#pushed_shas[@]}" -gt 0 ]; then
 fi
 
 if ! command -v make >/dev/null 2>&1; then
-  echo "[pre-push] make not found — cannot run validation gate; skipping." >&2
-  exit 0
+  echo "[pre-push] make not found — cannot run the validation gate; refusing the push. Install make, or set MINNI_SKIP_HOOKS=1 to bypass deliberately." >&2
+  exit 1
 fi
 
 echo "[pre-push] running 'make check'…" >&2
@@ -132,7 +143,6 @@ echo "[pre-push] running 'make check'…" >&2
   done < <(git rev-parse --local-env-vars)
   make check
 )
-if [ -f "scripts/promote-proven.sh" ] && git diff --quiet && git diff --cached --quiet; then
-  bash scripts/promote-proven.sh --stamp-only pre-push >/dev/null 2>&1 || true
-fi
+# `make check` stamps the receipt itself (tier fast) when the gate passed on a
+# clean, unchanged tree; nothing is hand-stamped here.
 echo "[pre-push] OK" >&2

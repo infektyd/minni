@@ -57,16 +57,24 @@ def temp_git_repo(tmp_path: Path) -> Path:
     migrations_dir.mkdir(parents=True)
     (migrations_dir / "001_init.sql").write_text("SELECT 1;\n", encoding="utf-8")
 
-    # Fast deterministic Makefile with `check:` target that logs invocations and stamps
+    # Fast deterministic Makefile shaped like the real one: `check` runs the
+    # gate body through `promote-proven.sh --run-gate fast`. The body logs each
+    # run, fails if `.gate-fail` exists, and edits README.md mid-run if
+    # `.gate-mutate` exists.
     makefile = repo / "Makefile"
     makefile.write_text(
-        ".PHONY: check\n"
+        ".PHONY: check gate-fast gate-fast-scope\n"
         "check:\n"
+        "\t@bash scripts/promote-proven.sh --run-gate fast\n"
+        "gate-fast:\n"
         "\t@echo 'ran-make-check' >> .make-check-runs\n"
-        "\t@bash scripts/promote-proven.sh --stamp-only make-check\n",
+        "\t@if [ -f .gate-mutate ]; then echo mutated >> README.md; fi\n"
+        "\t@test ! -f .gate-fail\n"
+        "gate-fast-scope:\n"
+        "\t@echo 'unit fast scope, engine subset 2 files; full engine suite not run'\n",
         encoding="utf-8",
     )
-    (repo / ".gitignore").write_text(".make-check-runs\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(".make-check-runs\n.gate-fail\n.gate-mutate\n", encoding="utf-8")
     (repo / "README.md").write_text("# Test Repo\n", encoding="utf-8")
 
     _git(repo, "add", ".gitignore", "README.md", "Makefile", "src/minni/migrations/001_init.sql")
@@ -100,6 +108,16 @@ def _run_script(
     )
 
 
+def _stamp(repo: Path, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Stamp a receipt the only supported way: a real (fixture) fast gate run."""
+    return _run_script(repo, "--run-gate", "fast", env_overrides=env_overrides)
+
+
+def _receipt_lines(repo: Path) -> list[str]:
+    path = repo / ".git" / ".proven-shas"
+    return path.read_text(encoding="utf-8").strip().splitlines() if path.exists() else []
+
+
 def test_promote_script_exists_and_matches_global_copy() -> None:
     """scripts/promote-proven.sh must exist as a real executable file matching ~/.agents/scripts/promote-proven.sh."""
     assert PROMOTE_SCRIPT.exists(), "scripts/promote-proven.sh is missing"
@@ -113,34 +131,38 @@ def test_promote_script_exists_and_matches_global_copy() -> None:
         assert PROMOTE_SCRIPT.read_bytes() == global_script.read_bytes()
 
 
-def test_receipt_stamping_via_stamp_only_and_attest(temp_git_repo: Path) -> None:
-    """--stamp-only and --attest create .git/.proven-shas with '<tree_sha> <commit_sha> <ts> <gate>'."""
+def test_receipt_stamping_via_run_gate_and_attest(temp_git_repo: Path) -> None:
+    """--run-gate fast and --attest create .git/.proven-shas with '<tree_sha> <commit_sha> <ts> <tier>'."""
     expected_tree = _git(temp_git_repo, "rev-parse", "HEAD^{tree}").stdout.strip()
     expected_commit = _git(temp_git_repo, "rev-parse", "HEAD").stdout.strip()
     receipt_path = temp_git_repo / ".git" / ".proven-shas"
+    runs_file = temp_git_repo / ".make-check-runs"
 
-    # 1. --stamp-only creates receipt
-    res = _run_script(temp_git_repo, "--stamp-only", "unit-gate")
+    # 1. --run-gate fast runs the gate body and stamps tier `fast`
+    res = _stamp(temp_git_repo)
     assert res.returncode == 0, res.stderr
+    assert runs_file.read_text(encoding="utf-8").splitlines() == ["ran-make-check"]
     assert receipt_path.is_file() and not receipt_path.is_symlink()
-    lines = receipt_path.read_text(encoding="utf-8").strip().splitlines()
+    lines = _receipt_lines(temp_git_repo)
     assert len(lines) == 1
     parts = lines[0].split()
     assert len(parts) == 4
     assert parts[0] == expected_tree
     assert parts[1] == expected_commit
     assert int(parts[2]) > 1_700_000_000
-    assert parts[3] == "unit-gate"
+    assert parts[3] == "fast"
 
-    # 2. --stamp-only on dirty tree silently exits 0 without updating or poisoning receipt
+    # 2. a passing gate on a dirty tree exits 0 but never stamps
     receipt_path.unlink()
     (temp_git_repo / "README.md").write_text("# Dirty\n", encoding="utf-8")
-    dirty_res = _run_script(temp_git_repo, "--stamp-only", "poison-gate")
-    assert dirty_res.returncode == 0
+    dirty_res = _stamp(temp_git_repo)
+    assert dirty_res.returncode == 0, dirty_res.stderr
+    assert "no receipt stamped" in dirty_res.stdout
     assert not receipt_path.exists()
     _git(temp_git_repo, "checkout", "--", "README.md")
 
-    # 3. --attest runs the verification gate when receipt is missing and stamps .proven-shas
+    # 3. --attest runs the verification gate when receipt is missing and stamps .proven-shas;
+    #    a custom PROMOTE_VERIFY_CMD has unknown scope, so its tier is `custom` (untrusted)
     attest_res = _run_script(
         temp_git_repo,
         "--attest",
@@ -148,17 +170,86 @@ def test_receipt_stamping_via_stamp_only_and_attest(temp_git_repo: Path) -> None
     )
     assert attest_res.returncode == 0, attest_res.stderr
     assert receipt_path.is_file()
-    parts2 = receipt_path.read_text(encoding="utf-8").strip().splitlines()[-1].split()
+    parts2 = _receipt_lines(temp_git_repo)[-1].split()
     assert parts2[0] == expected_tree
     assert parts2[1] == expected_commit
-    assert parts2[3] == "custom-verify-cmd"
+    assert parts2[3] == "custom"
+    untrusted = _run_script(temp_git_repo, "--check-receipt")
+    assert untrusted.returncode != 0
+    assert "receipt-untrusted" in untrusted.stderr
 
-    # 4. --stamp-only and --check-receipt do not pathname-expand glob characters in gate_label
-    glob_res = _run_script(temp_git_repo, "--stamp-only", "gate*?[a-z]")
-    assert glob_res.returncode == 0, glob_res.stderr
-    check_glob = _run_script(temp_git_repo, "--check-receipt")
-    assert check_glob.returncode == 0, check_glob.stderr
-    assert "gate=gate*?[a-z]" in check_glob.stdout
+    # 4. --attest without a custom command runs the Makefile fast gate body and stamps `fast`
+    receipt_path.unlink()
+    attest_make = _run_script(temp_git_repo, "--attest")
+    assert attest_make.returncode == 0, attest_make.stderr
+    assert _receipt_lines(temp_git_repo)[-1].split()[3] == "fast"
+    check_ok = _run_script(temp_git_repo, "--check-receipt")
+    assert check_ok.returncode == 0, check_ok.stderr
+    assert "gate=fast" in check_ok.stdout
+
+
+def test_receipts_come_only_from_a_real_passing_gate_run(temp_git_repo: Path) -> None:
+    """Bug: `--stamp-only <any label>` wrote a receipt without running anything, and the
+    receipt readers trusted any label. Now there is no hand-stamping path, a failing or
+    tree-changing gate stamps nothing, and hand-written labels are rejected."""
+    receipt_path = temp_git_repo / ".git" / ".proven-shas"
+    tree_sha = _git(temp_git_repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+    commit_sha = _git(temp_git_repo, "rev-parse", "HEAD").stdout.strip()
+
+    # 1. the hand-stamp CLI path is gone
+    for args in (("--stamp-only", "make-check"), ("--stamp-only=pre-push",)):
+        hand = _run_script(temp_git_repo, *args)
+        assert hand.returncode == 2, hand.stdout + hand.stderr
+        assert "unknown argument" in hand.stderr
+        assert not receipt_path.exists()
+
+    # 2. --run-gate accepts only the `fast` tier
+    bad_tier = _run_script(temp_git_repo, "--run-gate", "full")
+    assert bad_tier.returncode == 2
+    assert not receipt_path.exists()
+
+    # 3. a failing gate propagates its exit code and stamps nothing
+    (temp_git_repo / ".gate-fail").write_text("x", encoding="utf-8")
+    failed = _stamp(temp_git_repo)
+    assert failed.returncode != 0
+    assert "no receipt stamped" in failed.stderr
+    assert not receipt_path.exists()
+    (temp_git_repo / ".gate-fail").unlink()
+
+    # 4. a gate that dirties the tree mid-run passes but stamps nothing
+    (temp_git_repo / ".gate-mutate").write_text("x", encoding="utf-8")
+    mutated = _stamp(temp_git_repo)
+    assert mutated.returncode == 0, mutated.stderr
+    assert "no receipt stamped" in mutated.stdout
+    assert not receipt_path.exists()
+    (temp_git_repo / ".gate-mutate").unlink()
+    _git(temp_git_repo, "checkout", "--", "README.md")
+
+    # 5. a hand-written receipt with a non-gate label is rejected by --check-receipt
+    for label in ("make-check", "pre-push", "manual", "gate*?[a-z]"):
+        receipt_path.write_text(f"{tree_sha} {commit_sha} {int(time.time())} {label}\n", encoding="utf-8")
+        res = _run_script(temp_git_repo, "--check-receipt")
+        assert res.returncode != 0, f"label {label!r} was trusted: {res.stdout}"
+        assert "receipt-untrusted" in res.stderr
+        assert "run make check" in res.stderr
+
+    # 6. `make check` itself stamps tier fast, and that receipt is accepted
+    receipt_path.unlink()
+    made = subprocess.run(["make", "check"], cwd=temp_git_repo, text=True, capture_output=True)
+    assert made.returncode == 0, made.stdout + made.stderr
+    assert _receipt_lines(temp_git_repo)[-1].split()[3] == "fast"
+    assert _run_script(temp_git_repo, "--check-receipt").returncode == 0
+
+
+def test_dry_run_pr_body_states_the_real_receipt_scope(temp_git_repo: Path) -> None:
+    """The promotion PR body must say which gate tier ran and its scope, not 'Verified clean'."""
+    assert _stamp(temp_git_repo).returncode == 0
+    res = _run_script(temp_git_repo, "--dry-run")
+    assert res.returncode == 0, res.stderr
+    assert "Verified clean" not in res.stdout
+    assert (
+        "**Rootside receipt (fast)**: unit fast scope, engine subset 2 files; full engine suite not run" in res.stdout
+    ), res.stdout
 
 
 def test_check_receipt_happy_path_and_rejection_cases(temp_git_repo: Path) -> None:
@@ -170,7 +261,7 @@ def test_check_receipt_happy_path_and_rejection_cases(temp_git_repo: Path) -> No
     assert missing_res.returncode != 0
 
     # Stamp a valid receipt -> --check-receipt exits 0 in <0.2s
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check").returncode == 0
+    assert _stamp(temp_git_repo).returncode == 0
     t0 = time.monotonic()
     ok_res = _run_script(temp_git_repo, "--check-receipt")
     elapsed = time.monotonic() - t0
@@ -186,14 +277,14 @@ def test_check_receipt_happy_path_and_rejection_cases(temp_git_repo: Path) -> No
     assert changed_res.returncode != 0
 
     # Re-stamp for the new tree and verify it passes
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check").returncode == 0
+    assert _stamp(temp_git_repo).returncode == 0
     assert _run_script(temp_git_repo, "--check-receipt").returncode == 0
 
     # Case C: receipt timestamp is older than PROVEN_TTL_SECONDS -> non-zero
     tree_sha = _git(temp_git_repo, "rev-parse", "HEAD^{tree}").stdout.strip()
     commit_sha = _git(temp_git_repo, "rev-parse", "HEAD").stdout.strip()
     old_ts = int(time.time()) - 5
-    receipt_path.write_text(f"{tree_sha} {commit_sha} {old_ts} make-check\n", encoding="utf-8")
+    receipt_path.write_text(f"{tree_sha} {commit_sha} {old_ts} fast\n", encoding="utf-8")
     expired_res = _run_script(
         temp_git_repo,
         "--check-receipt",
@@ -202,7 +293,7 @@ def test_check_receipt_happy_path_and_rejection_cases(temp_git_repo: Path) -> No
     assert expired_res.returncode != 0
 
     # Restore fresh receipt
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check").returncode == 0
+    assert _stamp(temp_git_repo).returncode == 0
 
     # Case D1: tracked working tree dirty (unstaged modification) -> non-zero
     (temp_git_repo / "README.md").write_text("# Unstaged dirty\n", encoding="utf-8")
@@ -226,7 +317,7 @@ def test_check_receipt_happy_path_and_rejection_cases(temp_git_repo: Path) -> No
     symlink_check = _run_script(temp_git_repo, "--check-receipt")
     assert symlink_check.returncode != 0
     assert "symlink" in symlink_check.stderr.lower()
-    symlink_stamp = _run_script(temp_git_repo, "--stamp-only", "make-check")
+    symlink_stamp = _stamp(temp_git_repo)
     assert symlink_stamp.returncode != 0
     assert "symlink" in symlink_stamp.stderr.lower()
 
@@ -249,14 +340,14 @@ def test_forbidden_files_and_public_boundary_grep_fallback(temp_git_repo: Path) 
     (temp_git_repo / ".env.example").write_text("FOO=bar\n", encoding="utf-8")
     _git(temp_git_repo, "add", ".env.example")
     _git(temp_git_repo, "commit", "-m", "add .env.example")
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check").returncode == 0
+    assert _stamp(temp_git_repo).returncode == 0
     assert _run_script(temp_git_repo, "--check-receipt", env_overrides={"PATH": "/usr/bin:/bin"}).returncode == 0
 
     # Add a forbidden scratch file pr_description.md -> --check-receipt fails even when stamped
     (temp_git_repo / "pr_description.md").write_text("scratch\n", encoding="utf-8")
     _git(temp_git_repo, "add", "pr_description.md")
     _git(temp_git_repo, "commit", "-m", "add forbidden pr_description.md")
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check").returncode == 0
+    assert _stamp(temp_git_repo).returncode == 0
     forbidden_res = _run_script(temp_git_repo, "--check-receipt")
     assert forbidden_res.returncode != 0
     assert "pr_description.md" in forbidden_res.stderr
@@ -289,9 +380,9 @@ def test_pre_push_hook_skips_make_check_on_fresh_receipt_and_runs_when_missing_o
     env["HOME"] = str(fake_home)
 
     # 1. Stamp fresh receipt -> pre-push skips make check in <1s and forwards stdin to global hook
-    assert _run_script(temp_git_repo, "--stamp-only", "make-check", env_overrides={"HOME": str(fake_home)}).returncode == 0
+    assert _stamp(temp_git_repo, env_overrides={"HOME": str(fake_home)}).returncode == 0
     runs_file = temp_git_repo / ".make-check-runs"
-    assert not runs_file.exists()
+    runs_file.unlink()
 
     t0 = time.monotonic()
     res_skip = subprocess.run(
@@ -313,7 +404,7 @@ def test_pre_push_hook_skips_make_check_on_fresh_receipt_and_runs_when_missing_o
     # 2. Expired receipt -> pre-push runs make check and refreshes receipt
     receipt_path = temp_git_repo / ".git" / ".proven-shas"
     old_ts = int(time.time()) - 10
-    receipt_path.write_text(f"{tree_sha} {head_sha} {old_ts} make-check\n", encoding="utf-8")
+    receipt_path.write_text(f"{tree_sha} {head_sha} {old_ts} fast\n", encoding="utf-8")
     env_expired = env.copy()
     env_expired["PROVEN_TTL_SECONDS"] = "1"
     res_expired = subprocess.run(
@@ -340,7 +431,69 @@ def test_pre_push_hook_skips_make_check_on_fresh_receipt_and_runs_when_missing_o
     assert res_unstamped.returncode == 0, res_unstamped.stdout + res_unstamped.stderr
     assert len(runs_file.read_text(encoding="utf-8").splitlines()) == 2
     assert receipt_path.is_file()
-    assert tree_sha in receipt_path.read_text(encoding="utf-8")
+    assert f"{tree_sha} {head_sha} " in receipt_path.read_text(encoding="utf-8")
+    assert _receipt_lines(temp_git_repo)[-1].split()[3] == "fast"
+
+
+def _run_pre_push(repo: Path, env: dict[str, str], stdin_payload: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(repo / ".githooks" / "pre-push"), "origin", "https://example.invalid/repo.git"],
+        cwd=repo,
+        env=env,
+        input=stdin_payload,
+        text=True,
+        capture_output=True,
+    )
+
+
+def test_pre_push_rejects_hand_labelled_receipts_and_missing_make(temp_git_repo: Path, tmp_path: Path) -> None:
+    """Bug: pre-push trusted any receipt label (so a hand stamp skipped the gate) and
+    exited 0 ('skipping') when make was missing. Now an untrusted label forces a real
+    gate run, and a missing make refuses the push unless MINNI_SKIP_HOOKS=1."""
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    head_sha = _git(temp_git_repo, "rev-parse", "HEAD").stdout.strip()
+    tree_sha = _git(temp_git_repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+    stdin_payload = f"refs/heads/main {head_sha} refs/heads/main {'0' * 40}\n"
+    env = os.environ.copy()
+    env["HOME"] = str(fake_home)
+    receipt_path = temp_git_repo / ".git" / ".proven-shas"
+    runs_file = temp_git_repo / ".make-check-runs"
+
+    # 1. a fresh hand-labelled receipt is not trusted: the hook runs the gate
+    receipt_path.write_text(f"{tree_sha} {head_sha} {int(time.time())} make-check\n", encoding="utf-8")
+    res = _run_pre_push(temp_git_repo, env, stdin_payload)
+    combined = res.stdout + res.stderr
+    assert res.returncode == 0, combined
+    assert "receipt-untrusted" in combined
+    assert "Fresh rootside receipt verified" not in combined
+    assert runs_file.read_text(encoding="utf-8").splitlines() == ["ran-make-check"]
+    assert _receipt_lines(temp_git_repo)[-1].split()[3] == "fast"
+
+    # 2. no make on PATH and no trusted receipt -> push refused
+    receipt_path.unlink()
+    bin_dir = tmp_path / "bin_no_make"
+    bin_dir.mkdir()
+    # Mirror the normal PATH except `make`.
+    for path_dir in os.environ.get("PATH", "").split(os.pathsep):
+        if not path_dir or not Path(path_dir).is_dir():
+            continue
+        for entry in Path(path_dir).iterdir():
+            if entry.name in ("make", "gmake") or (bin_dir / entry.name).exists():
+                continue
+            if entry.is_file() and os.access(entry, os.X_OK):
+                (bin_dir / entry.name).symlink_to(entry)
+    assert shutil.which("make", path=str(bin_dir)) is None
+    env_no_make = env.copy()
+    env_no_make["PATH"] = str(bin_dir)
+    no_make = _run_pre_push(temp_git_repo, env_no_make, stdin_payload)
+    assert no_make.returncode != 0, no_make.stdout + no_make.stderr
+    assert "make not found" in no_make.stderr
+
+    # 3. the deliberate opt-out still works
+    env_skip = env_no_make.copy()
+    env_skip["MINNI_SKIP_HOOKS"] = "1"
+    assert _run_pre_push(temp_git_repo, env_skip, stdin_payload).returncode == 0
 
 
 def test_github_workflows_fast_pass_and_hygiene_guards() -> None:
