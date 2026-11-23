@@ -86,6 +86,7 @@ import yaml
 from minni.afm_provider import resolve_afm_mode
 from minni.config import normalize_workspace_scope
 from minni.model_provider import default_provider_chain
+from minni.minnid_runtime.redaction import redact_text
 from minni.safety import is_instruction_like
 from minni.afm_passes.inbox_archive import archive_inbox_file
 from minni.afm_passes.inbox_ingest import (
@@ -141,18 +142,41 @@ UNSECTIONED_TITLE = "Session summary"
 SESSION_NOTE_DIR = ("wiki", "sessions")
 
 
+#: `Authorization: Bearer|Basic|Token <cred>` header lines (any scheme).
+_AUTH_HEADER = re.compile(
+    r"(?i)\b(authorization)\b\s*[:=]\s*(?:(bearer|basic|token)\s+)?[^\s\"',;]+"
+)
+#: Standalone `Bearer <token>`; the token must carry a non-letter character so
+#: prose like "bearer of bad news" is left alone.
+_BARE_BEARER = re.compile(
+    r"(?i)\b(bearer)\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{6,}"
+)
+
+
 def _redact(text: str) -> str:
-    """Local-path / secret scrub for candidate content (subset of the
-    afm_provider._safe_status_error patterns, without its 240-char truncation)."""
+    """Secret / local-path scrub for candidate content, AFM payloads and the
+    personal session note.
+
+    Delegates to the canonical engine redactor
+    (``minnid_runtime.redaction.redact_text``: password / secret / token /
+    bearer assignments, JSON-quoted forms, PEM private-key blocks, bare
+    provider tokens, /Users|/Volumes|/private|/home paths) and keeps the local
+    extras it lacks: the shorter ``sk-`` floor, /var|/tmp|/Library and Windows
+    drive paths, and ``Authorization:`` / ``Bearer <token>`` header forms. The
+    local path/key scrubs run first so their markers stay stable.
+    """
     text = re.sub(
         r"\b(x-api-key|api[-_]?key|apikey|access[-_]?token|secret[-_]?key)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;)]+",
         r"\1=[redacted]",
         text,
         flags=re.IGNORECASE,
     )
+    text = _AUTH_HEADER.sub(lambda m: f"{m.group(1)}: [redacted]", text)
+    text = _BARE_BEARER.sub(lambda m: f"{m.group(1)} [redacted]", text)
     text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted-key]", text)
-    text = re.sub(r"/(?:Users|Volumes|private|var|tmp|Library)/[^\s\"')]+", "[local-path]", text)
+    text = re.sub(r"/(?:Users|Volumes|private|var|tmp|Library|home)/[^\s\"')]+", "[local-path]", text)
     text = re.sub(r"\b[A-Za-z]:[\\/][^\s\"')]+", "[local-path]", text)
+    text, _changed = redact_text(text)
     return text
 
 

@@ -1351,3 +1351,80 @@ def test_routine_other_kind_routing_is_not_counted_as_a_drop(tmp_path, monkeypat
         assert not snap.get("compact_distillation_dropped_total"), snap
     finally:
         obs.METRICS.reset()
+
+
+_LEAKY_SECRETS = {
+    "password": "hunter2",
+    "bearer": "abc.def",
+    "json_token": "tok-x9QxZ",
+    "pem_body": "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+    "home_path": "/home/bob/x",
+}
+
+
+def _leaky_summary() -> str:
+    # Assembled at runtime so the literal PEM armour never sits in a tracked
+    # line (check-public-content.sh flags it as a private-key shape).
+    armour = "-" * 5
+    kind = "PRIVATE" + " KEY"
+    pem = (
+        f"{armour}BEGIN {kind}{armour}\n"
+        f"   {_LEAKY_SECRETS['pem_body']}\n"
+        f"   {armour}END {kind}{armour}"
+    )
+    return (
+        "1. Key technical concepts:\n"
+        f"   The daemon login used password={_LEAKY_SECRETS['password']} during the fd leak repro.\n"
+        f"   The proxy sent Authorization: Bearer {_LEAKY_SECRETS['bearer']} on every retry.\n"
+        f"   Config carried {{\"token\": \"{_LEAKY_SECRETS['json_token']}\"}} inline.\n"
+        f"   Key material: {pem}\n"
+        f"   Repro logs live in {_LEAKY_SECRETS['home_path']} on the linux box.\n"
+        "2. Errors and fixes:\n"
+        "   Fixed the teardown race by closing the cached sqlite connection first.\n"
+    )
+
+
+def test_redact_scrubs_canonical_secret_classes():
+    """compact_distillation._redact used to miss password=, Bearer headers,
+    JSON-quoted tokens, PEM private keys and /home paths."""
+    import minni.afm_passes.compact_distillation as mod
+
+    out = mod._redact(_leaky_summary())
+    for name, value in _LEAKY_SECRETS.items():
+        assert value not in out, f"{name} leaked: {out}"
+    assert "BEGIN PRIVATE KEY" not in out
+    # Prose survives.
+    assert "teardown race" in out
+
+
+def test_compact_distillation_paths_redact_canonical_secret_classes(tmp_path):
+    """Every compact-distillation output surface (AFM payload, stored shared
+    candidate, personal session note) is scrubbed of the canonical classes."""
+    import minni.afm_passes.compact_distillation as mod
+
+    payloads = []
+
+    class FakeResult:
+        ok = True
+        data = {"title": "Fd leak", "assertion": "Close the cached sqlite connection before teardown"}
+
+    class FakeChain:
+        def native_op(self, operation, payload, timeout=2.0):
+            payloads.append(payload.get("text") or "")
+            return FakeResult()
+
+    doc = {"summary_text": _leaky_summary()}
+    mod._distill_file(doc, FakeChain())
+    fallback_candidates, _personal, _dropped = mod._distill_file(doc, None)
+    note = mod._session_note_text(doc, "codex", "note.json", "2026-11-22T00:00:00.000Z")
+
+    assert payloads, "session_distill must be invoked for the shared sections"
+    surfaces = {
+        "afm_payload": "\n".join(payloads),
+        "fallback_candidates": "\n".join(text for text, _afm in fallback_candidates),
+        "session_note": note,
+    }
+    assert fallback_candidates, "fallback path must still yield candidates"
+    for surface, text in surfaces.items():
+        for name, value in _LEAKY_SECRETS.items():
+            assert value not in text, f"{name} leaked via {surface}: {text}"
