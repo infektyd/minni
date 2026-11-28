@@ -37,12 +37,13 @@ RUFF ?= $(VENV_PY) -m ruff
 PLUGIN_DIR := plugins/minni
 SOCKET ?= $(HOME)/.minni/run/minnid.sock
 
-# Scoped engine pytest for `make check`: a fast, model-free core that exercises
-# daemon import, dispatch, status, learn/read, and the observability surface.
+# Scoped engine pytest for `make check`: a fast, model-free core selected via
+# `@pytest.mark.gate` (`pytestmark = pytest.mark.gate`) covering daemon import,
+# dispatch, status, learn/read, redaction, locks, and the observability surface.
 # FAST_GATE_PYTEST is the stamped fast gate's fixed scope. Override CHECK_PYTEST
 # to widen or narrow a one-off run, e.g. `make check CHECK_PYTEST="tests -q"`;
 # such a run executes the same body but never stamps a receipt.
-FAST_GATE_PYTEST := tests/test_g01_numpy_env.py tests/test_obs.py tests/test_pr11_observability.py tests/test_minni_cli.py tests/test_worktree_import_resolution.py tests/test_promote_proven.py tests/test_python_version_gate.py tests/test_diagnose_legacy_aliases_uri.py tests/test_harness_envelope_parity.py tests/test_durability_parity.py tests/test_read_recent_learning_ids.py tests/test_recent_learnings_durability.py tests/test_recall_replay_private_root.py tests/test_recall_replay_corpus.py tests/test_recall_replay_harness.py tests/test_recall_replay_miner.py -q
+FAST_GATE_PYTEST := tests -m gate -q
 CHECK_PYTEST ?= $(FAST_GATE_PYTEST)
 # What the gate-fast body runs; plain `=` so an environment variable cannot
 # narrow it (promote-proven.sh clears inherited command-line overrides).
@@ -59,7 +60,8 @@ help:
 	@echo "  build      build the plugin (tsc)"
 	@echo "  test       full engine pytest + plugin test (heavy)"
 	@echo "  test-engine  full engine pytest suite (override ENGINE_PYTEST)"
-	@echo "  check      fast gate: lint + typecheck + plugin build/test + scoped engine pytest"
+	@echo "  check      fast gate: lint + typecheck + plugin build/test + engine -m gate pytest"
+	@echo "  check-full full gate: lint + typecheck + plugin build/test + full engine pytest"
 	@echo "  attest     full rootside attestation (scripts/promote-proven.sh --attest)"
 	@echo "  promote    promote proven local main to origin and sync-root (scripts/promote-proven.sh)"
 	@echo "  coverage   plugin (node) + engine (pytest-cov) coverage with floors"
@@ -171,8 +173,10 @@ coverage-engine:
 
 # ── Validation gate ────────────────────────────────────────────────────────
 # Fast, deterministic gate suitable for pre-push / CI. Runs both surfaces'
-# static gates plus a scoped engine pytest (not the full model-loading suite).
-.PHONY: check gate-fast gate-fast-scope
+# static gates plus the `@pytest.mark.gate` engine suite (not the full
+# model-loading suite). `make check-full` runs the complete engine suite and
+# stamps a `full` receipt.
+.PHONY: check check-full gate-fast gate-full gate-fast-scope
 ifeq ($(strip $(CHECK_PYTEST)),$(strip $(FAST_GATE_PYTEST)))
 check:
 	@bash scripts/promote-proven.sh --run-gate fast
@@ -182,15 +186,24 @@ check:
 	@echo "[check] custom CHECK_PYTEST scope — no receipt stamped."
 endif
 
+check-full:
+	@bash scripts/promote-proven.sh --run-gate full
+
 # The fast gate body. Run it via `make check`; on its own it never stamps.
 gate-fast: lint typecheck build
 	@bash scripts/check-public-content.sh
 	cd $(PLUGIN_DIR) && npm test
 	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(GATE_PYTEST)
 
+# The full gate body. Run it via `make check-full`; on its own it never stamps.
+gate-full: lint typecheck build
+	@bash scripts/check-public-content.sh
+	cd $(PLUGIN_DIR) && npm test
+	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(ENGINE_PYTEST)
+
 # One-line scope of the fast gate, quoted in promotion PR bodies.
 gate-fast-scope:
-	@echo "lint, typecheck, build, content scan, plugin suite, engine subset $(words $(filter tests/%,$(FAST_GATE_PYTEST))) files; full engine suite not run"
+	@echo "lint, typecheck, build, content scan, plugin suite, engine -m gate fast suite; full engine suite not run"
 
 .PHONY: attest promote
 attest:

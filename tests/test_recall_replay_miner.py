@@ -14,6 +14,9 @@ from scripts.recall_replay.miner import (
     normalize_error_signature,
     resolve_project_key,
 )
+import pytest
+
+pytestmark = pytest.mark.gate
 
 
 def test_resolve_project_key_shares_git_common_dir_across_worktrees(tmp_path: Path) -> None:

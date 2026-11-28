@@ -11,6 +11,9 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 from pathlib import Path
+import pytest
+
+pytestmark = pytest.mark.gate
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "diagnose_legacy_aliases.py"

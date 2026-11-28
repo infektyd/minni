@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 
 from minni.redaction import redact_paths, redact_secrets, redact_text, redact_value
+import pytest
+
+pytestmark = pytest.mark.gate
 
 CORPUS_PATH = Path(__file__).resolve().parent / "fixtures" / "redaction_corpus.json"
 

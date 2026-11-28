@@ -21,6 +21,8 @@ from minni.file_lock import (
     read_process_start_marker,
 )
 
+pytestmark = pytest.mark.gate
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FILE_LOCK_JS = REPO_ROOT / "plugins" / "minni" / "dist" / "file-lock.js"
 

@@ -4,6 +4,9 @@ Ensures NumPy and FAISS expose the constructors the engine needs. These catch
 partial installs (e.g. namespace packages without full wheels on py3.14).
 """
 import numpy as np
+import pytest
+
+pytestmark = pytest.mark.gate
 
 def test_numpy_has_version_and_core_constructors():
     """NumPy must expose __version__ and the array factories used by retrieval/faiss."""

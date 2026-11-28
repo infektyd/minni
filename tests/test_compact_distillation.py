@@ -10,6 +10,9 @@ Follows the test_inbox_ingest.py harness pattern (isolated tmp DB + config).
 import json
 import os
 import sys
+import pytest
+
+pytestmark = pytest.mark.gate
 
 sys.path.insert(0, os.path.dirname(__file__))
 

@@ -15,6 +15,8 @@ from scripts.recall_replay.private_root import (
     resolve_private_root,
 )
 
+pytestmark = pytest.mark.gate
+
 
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
