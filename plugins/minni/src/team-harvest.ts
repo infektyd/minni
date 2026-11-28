@@ -1,4 +1,11 @@
-import { AFM_PREPARE_TASK_MODEL, AFM_PREPARE_TASK_URL } from "./config.js";
+import path from "node:path";
+
+import {
+  AFM_PREPARE_TASK_MODEL,
+  AFM_PREPARE_TASK_URL,
+  isAgentUninstalled,
+  uninstalledAgentDenialMessage,
+} from "./config.js";
 import { defaultProviderChain, type ChatRequest } from "./providers.js";
 import { redactText } from "./redaction.js";
 import type { TeamAgentResultInput } from "./team.js";
@@ -147,8 +154,20 @@ export async function harvestEvidence(
   let written = 0;
   let skipped = 0;
 
+  const vaultHome = path.basename(path.resolve(input.vaultPath)).endsWith("-vault")
+    ? path.dirname(path.resolve(input.vaultPath))
+    : undefined;
+
   for (const report of input.reports) {
     const agentId = report.agentId || "unknown-agent";
+    if (
+      agentId !== "unknown-agent" &&
+      (isAgentUninstalled(agentId, vaultHome) || isAgentUninstalled(agentId))
+    ) {
+      learnings.push(skippedEntry(agentId, uninstalledAgentDenialMessage(agentId)));
+      skipped += 1;
+      continue;
+    }
     let raw = "";
     try {
       raw = await callAfm(HARVEST_SYSTEM_PROMPT, buildUserPrompt(input, report));

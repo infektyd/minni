@@ -259,12 +259,17 @@ def _lazy_retrieval():
 def _vault_agent_id(vault_path: Path) -> Optional[str]:
     try:
         from minni.afm_passes.inbox_ingest import _VAULT_SLUG_TO_AGENT_ID
+        from minni.principal import is_agent_uninstalled
 
         name = vault_path.name
         if not name.endswith("-vault"):
             return None
-        agent_id = _VAULT_SLUG_TO_AGENT_ID.get(name[: -len("-vault")])
-        return validate_agent_id(agent_id) if agent_id else None
+        slug = name[: -len("-vault")]
+        agent_id = _VAULT_SLUG_TO_AGENT_ID.get(slug)
+        validated = validate_agent_id(agent_id) if agent_id else None
+        if is_agent_uninstalled(slug) or (validated and is_agent_uninstalled(validated)):
+            return None
+        return validated
     except Exception:
         return None
 
@@ -808,6 +813,16 @@ def _handle_gate_shared(params: dict, request_id: Any) -> dict:
     if getattr(principal, "deny_reason", None) == "reserved_agent_id":
         return _make_reserved_agent_id_error(
             principal.agent_id, "gate.shared", request_id
+        )
+    if getattr(principal, "deny_reason", None) == "agent_uninstalled":
+        from minni.principal import make_capability_denied_error
+
+        return make_capability_denied_error(
+            "gate.shared",
+            "gate.shared",
+            request_id,
+            principal_id=principal.agent_id,
+            deny_reason="agent_uninstalled",
         )
     # Fail-loud on an unknown/unauthorized identity: a default-deny principal
     # (no capabilities AND no vault roots) must NOT receive a bare status:ok —

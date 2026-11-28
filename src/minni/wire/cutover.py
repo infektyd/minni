@@ -52,6 +52,7 @@ from minni.wire.registry import (
 from minni.wire.wired import (
     _load_wired,
     build_wired_v2,
+    is_host_uninstalled,
     record_ui_scanner_gate,
     save_wired_v2,
 )
@@ -702,7 +703,10 @@ def _check_catalog_launcher_files(home: Path) -> list[tuple[str, Path, str]]:
     """Verify every catalog host's non-node wrapper launcher exists and is executable (file-only, no node exec)."""
     failures: list[tuple[str, Path, str]] = []
     seen: set[tuple[str, Path]] = set()
+    wired_doc = _load_wired(home / ".minni" / "plugin" / "wired.json")
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=home):
+            continue
         for surf in hspec.get("surfaces", []):
             if not isinstance(surf, dict):
                 continue
@@ -732,7 +736,10 @@ def _probe_catalog_host_launchers(vdir: Path, home: Path) -> tuple[bool, str]:
             f"catalog launcher probe failed for {host_id} ({cmd_path}): wrapper missing or not executable",
         )
     probed: set[tuple[str, tuple[str, ...], str]] = set()
+    wired_doc = _load_wired(home / ".minni" / "plugin" / "wired.json")
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=home):
+            continue
         agent_id = str(hspec.get("agent_id") or host_id)
         vault_path = expand_for_home(str(hspec.get("vault_path") or f"~/.minni/{host_id}-vault"), home=home)
         host_env = {
@@ -829,7 +836,8 @@ def _mcp_surface_expected_on_home(
     spath: Path,
     wired_doc: dict[str, Any] | None,
 ) -> bool:
-    _ = (host_id, wired_doc)
+    if is_host_uninstalled(host_id, wired_doc, home=home):
+        return False
     if spath.name == ".claude.json":
         return (home / ".claude").is_dir()
     if spath.name == "kilo.json":
@@ -1487,6 +1495,24 @@ def _build_dry_run_plan_with_ref(
 
     hosts_plan: dict[str, dict[str, Any]] = {}
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=home):
+            hosts_plan[host_id] = {
+                "agent_id": str(hspec.get("agent_id") or host_id),
+                "status": "uninstalled",
+                "skipped": True,
+                "reason": "host_uninstalled",
+                "running": False,
+                "surfaces": [],
+                "would-write": [],
+                "would-create": [],
+                "would-defer": [],
+                "would-archive": [],
+                "would-skip": [],
+                "would-abort": [],
+                "would_abort": [],
+                "stale_locks": [],
+            }
+            continue
         hosts_plan[host_id] = {
             "agent_id": str(hspec.get("agent_id") or host_id),
             "running": host_id in active_running,
@@ -1617,6 +1643,8 @@ def _build_dry_run_plan_with_ref(
     container_and_registry_surfaces: list[tuple[str, str, Path, dict[str, Any], bool]] = []
     config_and_file_surfaces: list[tuple[str, str, Path, dict[str, Any], bool]] = []
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=home):
+            continue
         rewrite_hazard = str(hspec.get("rewrite_on_run_hazard") or "none") != "none"
         for surf in hspec.get("surfaces", []):
             if not isinstance(surf, dict):
@@ -1651,7 +1679,7 @@ def _build_dry_run_plan_with_ref(
         container_and_registry_surfaces + config_and_file_surfaces
     )
     muse_legacy_cfg = home / ".muse" / "config.json"
-    if muse_legacy_cfg.is_file():
+    if muse_legacy_cfg.is_file() and not is_host_uninstalled("muse", wired_doc, home=home):
         all_surfaces.append(
             (
                 "muse",
@@ -2368,8 +2396,11 @@ def execute_atomic_cutover(
         )
 
     # H16 pre-flip abort check before any write or probe: if any commands_dir is a non-symlink, abort immediately.
+    wired_doc = _load_wired(plugin_dir / "wired.json")
     early_would_abort: list[dict[str, Any]] = []
     for _host_id, _hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(_host_id, wired_doc, home=home):
+            continue
         for _surf in _hspec.get("surfaces", []):
             if not isinstance(_surf, dict) or str(_surf.get("kind") or "") != "commands_dir":
                 continue
@@ -2452,6 +2483,8 @@ def execute_atomic_cutover(
     container_and_registry_surfaces: list[tuple[str, str, Path, dict[str, Any], bool]] = []
     config_and_file_surfaces: list[tuple[str, str, Path, dict[str, Any], bool]] = []
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=home):
+            continue
         rewrite_hazard = str(hspec.get("rewrite_on_run_hazard") or "none") != "none"
         for surf in hspec.get("surfaces", []):
             if not isinstance(surf, dict):
@@ -2487,7 +2520,7 @@ def execute_atomic_cutover(
     )
 
     muse_legacy_cfg = home / ".muse" / "config.json"
-    if muse_legacy_cfg.is_file():
+    if muse_legacy_cfg.is_file() and not is_host_uninstalled("muse", wired_doc, home=home):
         all_surfaces.append(
             (
                 "muse",
@@ -3458,7 +3491,10 @@ def reconcile_all_hosts(
                     if not dry_run:
                         base_sv = str(target_version).split("+", 1)[0] if target_version else "0.6.0"
                         has_cmd_abort = False
+                        pre_wired_doc = _load_wired(plugin_dir / "wired.json")
                         for _hid, _hspec in HOST_SURFACE_CATALOG.items():
+                            if is_host_uninstalled(_hid, pre_wired_doc, home=resolved_home):
+                                continue
                             for _surf in _hspec.get("surfaces", []):
                                 if isinstance(_surf, dict) and str(_surf.get("kind") or "") == "commands_dir":
                                     _cp = Path(

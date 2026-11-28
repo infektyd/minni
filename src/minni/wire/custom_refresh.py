@@ -208,6 +208,12 @@ def _refresh(
     if platform not in _CUSTOM:
         return {**result, "reason": "unsupported custom host/config format"}
     home = Path(os.environ.get("HOME") or Path.home())
+    try:
+        from minni.wire.wired import is_host_uninstalled
+        if is_host_uninstalled(str(platform), home=home):
+            return {**result, "reason": "host uninstalled"}
+    except Exception:
+        pass
     config = Path(str(record.get("config_path", "")))
     allowed_configs = {home / rel for rel in _CUSTOM_ALLOWED.get(platform, (_CUSTOM[platform],))}
     if config not in allowed_configs or config.is_symlink():

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.resources
+import json as _json
 import shutil
+import socket as _socket
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,7 +43,12 @@ from minni.wire.platform import (
 )
 from minni.wire.preflight import preflight_platform
 from minni.wire.verify import run_verify
-from minni.wire.wired import make_record, upsert_wire
+from minni.wire.wired import (
+    is_host_uninstalled,
+    make_record,
+    reinstate_host,
+    upsert_wire,
+)
 from minni.wire.writers import (
     bootstrap_vault,
     load_json,
@@ -465,6 +472,8 @@ def run_wire(args) -> int:
                                     for w in wdoc.get("wires", []):
                                         if (
                                             isinstance(w, dict)
+                                            and w.get("status") != "uninstalled"
+                                            and not is_host_uninstalled(str(w.get("platform") or ""), wdoc)
                                             and w.get("install_root") == str(install_root)
                                             and w.get("version") == version
                                             and w.get("platform")
@@ -649,6 +658,31 @@ def run_wire(args) -> int:
                         str(workspace) if workspace else None,
                     )
                     upsert_wire(record, dry_run=False)
+                    if not bulk:
+                        reinstated = False
+                        h_re = reinstate_host(platform, dry_run=False)
+                        reinstated = bool(h_re.get("changed")) or reinstated
+                        try:
+                            from minni.principal import reinstate_agent_principal
+
+                            p_re = reinstate_agent_principal(spec.agent)
+                            reinstated = bool(p_re.get("changed")) or reinstated
+                        except Exception:
+                            pass
+                        if reinstated:
+                            extras["reinstated"] = True
+                        if socket.exists():
+                            try:
+                                _sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+                                _sock.settimeout(2.0)
+                                _sock.connect(str(socket))
+                                _sock.sendall(
+                                    (_json.dumps({"jsonrpc": "2.0", "id": 1, "method": "cache_reload", "params": {}}) + "\n").encode("utf-8")
+                                )
+                                _sock.recv(4096)
+                                _sock.close()
+                            except OSError:
+                                pass
 
                 # Claude Code reads hooks/skills/commands from the installPath in
                 # its plugin registry, so wiring the MCP server alone leaves that

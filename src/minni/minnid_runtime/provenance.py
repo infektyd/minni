@@ -10,6 +10,7 @@ from minni.principal import (
     IdentityMismatchError,
     make_capability_denied_error,
     make_mismatch_error,
+    uninstalled_denial_message,
 )
 
 from .rpc import make_error
@@ -93,6 +94,16 @@ def enforce_method_capability(
     """Return a JSON-RPC error when the stamped principal lacks the method cap."""
     if principal is None:
         return None
+    deny_reason = getattr(principal, "deny_reason", None)
+    if deny_reason == "agent_uninstalled" and method_name not in RECOVERY_ALLOWED_METHODS:
+        required = RPC_CAPABILITY_REQUIREMENTS.get(method_name) or method_name
+        return make_capability_denied_error(
+            required,
+            method_name,
+            request_id,
+            principal_id=principal.agent_id,
+            deny_reason="agent_uninstalled",
+        )
     required = RPC_CAPABILITY_REQUIREMENTS.get(method_name)
     if not required or principal.can(required):
         return None
@@ -100,7 +111,6 @@ def enforce_method_capability(
     # instead of a bare capability_denied that is byte-identical to a
     # provisioned-but-ungranted caller. deny_reason is only ever set by
     # principal.py's default-deny paths, so provisioned callers are unaffected.
-    deny_reason = getattr(principal, "deny_reason", None)
     if deny_reason == "unknown_identity":
         # A proper JSON-RPC ERROR, not a success-wrapped recovery envelope:
         # clients that only check for `error` (the shipped plugin included)

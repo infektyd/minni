@@ -232,7 +232,7 @@ export function wrapEnvelope(
     typeof optionsOrEvent === "string"
       ? {
           event: optionsOrEvent,
-          agent: maybeExtra?.agent ?? "claudecode",
+          agent: maybeExtra?.agent ?? "unknown-agent",
           body: (maybeBody ?? {}) as EnvelopeBody,
           budget: maybeBudget,
           priority: maybeExtra?.priority,
@@ -414,7 +414,7 @@ export function fitEnvelope<T extends EnvelopeBody>(
     let totalChars = nativePrefixLen + json.length;
     if (limits.event || limits.agent) {
       const ev = limits.event ?? "SessionStart";
-      const ag = limits.agent ?? "claudecode";
+      const ag = limits.agent ?? "unknown-agent";
       const open = `<minni:context version="${ENVELOPE_VERSION}" event="${ev}" agent="${ag}" tokens="${tokens}"${
         limits.tokenLimit ? ` budget="${limits.tokenLimit}"` : ""
       }>`;

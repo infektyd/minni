@@ -8,12 +8,15 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import {
+  agentIdForVaultDirName,
   DEFAULT_AGENT_ID,
   DEFAULT_VAULT_PATH,
   DEFAULT_WORKSPACE_ID,
+  isAgentUninstalled,
   normalizeWorkspaceId,
   resolveMcpSessionIdentity,
   resolveSessionWorkspaceId,
+  uninstalledAgentDenialMessage,
 } from "./config.js";
 import { assessLearningQualityAsync, auditSafeTitle, flagsSensitiveMaterial } from "./policy.js";
 import {
@@ -178,10 +181,43 @@ function textResult(text: string) {
   };
 }
 
+function defaultVaultHomeDir(): string | undefined {
+  const resolved = path.resolve(DEFAULT_VAULT_PATH);
+  return path.basename(resolved).endsWith("-vault") ? path.dirname(resolved) : undefined;
+}
+
+function checkAgentInstalledResult(
+  agentId: string,
+  operation: string,
+): ReturnType<typeof textResult> | undefined {
+  const vaultHome = defaultVaultHomeDir();
+  const effectiveAgent =
+    agentId === "unknown-agent"
+      ? agentIdForVaultDirName(path.basename(path.resolve(DEFAULT_VAULT_PATH))) || agentId
+      : agentId;
+  if (isAgentUninstalled(effectiveAgent, vaultHome) || isAgentUninstalled(effectiveAgent)) {
+    return textResult(
+      JSON.stringify(
+        modelSharedGatePayload({
+          status: "gate-rejected",
+          operation,
+          reason: "agent_uninstalled",
+          error: uninstalledAgentDenialMessage(effectiveAgent),
+        }),
+        null,
+        2,
+      ),
+    );
+  }
+  return undefined;
+}
+
 async function requireSharedGate(
   operation: string,
   details?: Record<string, unknown>,
 ): Promise<ReturnType<typeof textResult> | undefined> {
+  const uninstalled = checkAgentInstalledResult(DEFAULT_AGENT_ID, operation);
+  if (uninstalled) return uninstalled;
   const gate = await gateSharedOperation({
     operation,
     agentId: DEFAULT_AGENT_ID,
@@ -313,6 +349,8 @@ server.registerTool(
     },
   },
   async ({ query, layer, limit, workspaceId, scope, cross_agent, includeVault }) => {
+    const uninstalled = checkAgentInstalledResult(DEFAULT_AGENT_ID, "memory.recall");
+    if (uninstalled) return uninstalled;
     const mcpSession = resolveMcpSessionIdentity(DEFAULT_VAULT_PATH);
     await disarmRecallStateOnConsult(DEFAULT_VAULT_PATH, mcpSession).catch(() => false);
     const effectiveWorkspaceId = resolveSessionWorkspaceId(DEFAULT_VAULT_PATH, workspaceId);
@@ -394,6 +432,8 @@ server.registerTool(
     },
   },
   async ({ resultIds, chunkIds, references, handle, wikilink, depth }) => {
+    const uninstalled = checkAgentInstalledResult(DEFAULT_AGENT_ID, "memory.drill");
+    if (uninstalled) return uninstalled;
     const mcpSession = resolveMcpSessionIdentity(DEFAULT_VAULT_PATH);
     await disarmRecallStateOnConsult(DEFAULT_VAULT_PATH, mcpSession).catch(() => false);
     const result = await drillMemory({
@@ -432,6 +472,8 @@ server.registerTool(
     },
   },
   async ({ title: rawTitle, content, category, source, workspaceId, requireQuality }) => {
+    const uninstalled = checkAgentInstalledResult(DEFAULT_AGENT_ID, "memory.learn");
+    if (uninstalled) return uninstalled;
     const title =
       rawTitle?.trim() ||
       content
@@ -640,6 +682,8 @@ server.registerTool(
   }) => {
     const fromAgent = DEFAULT_AGENT_ID;
     const targetAgent = to_agent?.trim() || DEFAULT_AGENT_ID;
+    const targetUninstalled = checkAgentInstalledResult(targetAgent, "handoff.send");
+    if (targetUninstalled) return targetUninstalled;
     const gated = await requireSharedGate("handoff.send", {
       to_agent: targetAgent,
     });

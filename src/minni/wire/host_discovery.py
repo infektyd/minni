@@ -30,9 +30,134 @@ _SPECS = {
 # without executing a host; stale or non-executable symlinks do not qualify.
 _SYSTEM_LAUNCHER_ROOTS = (Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
 
-_ALIASES = {"claude": "claude-code", "kilo": "kilocode", "agy": "antigravity",
-            "grok-build": "grok", "grok-beta": "grok", "grok-tui": "grok",
+_ALIASES = {"claude": "claude-code", "claudecode": "claude-code", "kilo": "kilocode",
+            "agy": "antigravity", "grok-build": "grok", "grok-beta": "grok", "grok-tui": "grok",
             "antigravity-cli": "antigravity", "antigravity-ide": "antigravity"}
+
+_PLATFORM_TO_HOST_AGENT: dict[str, tuple[str, str]] = {
+    "codex": ("codex", "codex"),
+    "claude-code": ("claude-code", "claude-code"),
+    "claude-desktop": ("claude-desktop", "claude-code"),
+    "kilocode": ("kilocode", "kilocode"),
+    "gemini": ("antigravity", "gemini"),
+    "antigravity": ("antigravity", "gemini"),
+    "grok": ("grok-build", "grok-build"),
+    "cursor": ("cursor", "cursor"),
+    "devin": ("devin", "devin"),
+    "muse": ("muse", "muse"),
+}
+
+
+def _minni_home_for_discovery(home: Path) -> Path:
+    env_home = os.environ.get("MINNI_HOME", "").strip()
+    if env_home and home == Path(os.environ.get("HOME") or Path.home()):
+        return Path(env_home).expanduser()
+    return home / ".minni"
+
+
+def _is_platform_uninstalled(platform: str, home: Path) -> bool:
+    """Return True when `platform` (or its canonical agent) was explicitly uninstalled."""
+    norm = platform.strip().lower().replace("_", "-")
+    norm = _ALIASES.get(norm, norm)
+    host_id, agent_id = _PLATFORM_TO_HOST_AGENT.get(norm, (norm, norm))
+    aliases_for_check = {norm, host_id, agent_id}
+    mhome = _minni_home_for_discovery(home)
+
+    wired_path = mhome / "plugin" / "wired.json"
+    if wired_path.is_file():
+        try:
+            doc = json.loads(wired_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                uninstalled = doc.get("uninstalled_hosts")
+                if isinstance(uninstalled, list) and any(
+                    isinstance(x, str) and x.strip().lower() in aliases_for_check
+                    for x in uninstalled
+                ):
+                    return True
+                if isinstance(uninstalled, dict):
+                    for key, meta in uninstalled.items():
+                        meta_agent = (
+                            str(meta.get("agent_id") or "").strip().lower()
+                            if isinstance(meta, dict)
+                            else ""
+                        )
+                        meta_status = (
+                            str(meta.get("status", "uninstalled")).strip().lower()
+                            if isinstance(meta, dict)
+                            else "uninstalled"
+                        )
+                        if (
+                            str(key).strip().lower() in aliases_for_check
+                            or meta_agent in aliases_for_check
+                        ) and meta_status == "uninstalled":
+                            return True
+                hosts_map = doc.get("hosts")
+                if isinstance(hosts_map, dict):
+                    for key, entry in hosts_map.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        ent_status = str(entry.get("status") or "").strip().lower()
+                        ent_agent = str(entry.get("agent_id") or "").strip().lower()
+                        if ent_status == "uninstalled" and (
+                            str(key).strip().lower() in aliases_for_check
+                            or ent_agent in aliases_for_check
+                        ):
+                            return True
+                for entry in doc.get("wires") or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    ent_plat = str(entry.get("platform") or "").strip().lower()
+                    ent_host = str(entry.get("host_id") or "").strip().lower()
+                    if (
+                        (ent_plat in aliases_for_check or ent_host in aliases_for_check)
+                        and str(entry.get("status") or "").strip().lower() == "uninstalled"
+                    ):
+                        return True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    principals_dir = mhome / "principals"
+    local_path = principals_dir / "local.json"
+    if local_path.is_file():
+        try:
+            ldoc = json.loads(local_path.read_text(encoding="utf-8"))
+            if isinstance(ldoc, dict):
+                uids = ldoc.get("uninstalled_agent_ids")
+                if isinstance(uids, list) and any(
+                    isinstance(x, str) and x.strip().lower() in aliases_for_check
+                    for x in uids
+                ):
+                    return True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    marker = principals_dir / ".uninstalled"
+    if marker.is_file():
+        try:
+            lines = {
+                line.strip().lower()
+                for line in marker.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+            if lines & aliases_for_check:
+                return True
+        except OSError:
+            pass
+
+    json_marker = principals_dir / ".uninstalled.json"
+    if json_marker.is_file():
+        try:
+            jdoc = json.loads(json_marker.read_text(encoding="utf-8"))
+            uids = jdoc.get("uninstalled_agent_ids") if isinstance(jdoc, dict) else None
+            if isinstance(uids, list) and any(
+                isinstance(x, str) and x.strip().lower() in aliases_for_check
+                for x in uids
+            ):
+                return True
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return False
 
 
 @dataclass(frozen=True)
@@ -220,6 +345,15 @@ def host_decision(platform: str, *, bulk: bool = False, home: Path | None = None
     if platform.strip().lower() == "generic" and not bulk:
         return {"eligible": True, "status": "ready", "reason": "explicit generic integration",
                 "host": HostPresence("generic", "explicit", False, None, False).to_dict()}
+    resolved_home = Path(home) if home is not None else Path(os.environ.get("HOME") or Path.home())
+    if bulk and _is_platform_uninstalled(platform, resolved_home):
+        norm_p = _ALIASES.get(platform.strip().lower().replace("_", "-"), platform.strip().lower().replace("_", "-"))
+        return {
+            "eligible": False,
+            "status": "skipped",
+            "reason": f"host/agent explicitly uninstalled; bulk update preserves uninstall state (reinstall via 'minni wire {norm_p}')",
+            "host": HostPresence(norm_p, "uninstalled", False, False, False).to_dict(),
+        }
     host = discover_host(platform, home=home, path=path, app_roots=app_roots, launcher_roots=launcher_roots)
     if host.config_errors:
         return {"eligible": False, "status": "failed",

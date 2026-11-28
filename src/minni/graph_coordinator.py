@@ -559,6 +559,7 @@ def _plan_updates_action(
     new_agent_id: str,
     new_learning_id: int,
     target_state: Optional[Dict[str, Any]],
+    uninstalled_agents: Optional[Sequence[str] | set[str]] = None,
 ) -> Tuple[Tuple[int, ...], Optional[int], Optional[str]]:
     """Decide retire-vs-review for one validated `updates` candidate.
 
@@ -603,15 +604,31 @@ def _plan_updates_action(
         # Locked 8.1.1: the lower band persists the edge and queues a
         # pending review — retirement is structurally impossible here.
         return ((), first_ref, "below_supersede_floor")
+
+    def _is_retired_agent(aid: str) -> bool:
+        if uninstalled_agents is not None:
+            return aid in uninstalled_agents
+        try:
+            from minni.principal import is_agent_uninstalled
+
+            return is_agent_uninstalled(aid)
+        except Exception:
+            return False
+
+    uninstalled_active: List[Tuple[int, str]] = []
     self_active: List[int] = []
     self_done: List[int] = []
     self_other: List[int] = []
     other_active: List[int] = []
     for member in members:
         lid = int(member["learning_id"])
+        member_agent = str(member["agent_id"] or "")
         active = member["superseded_by"] is None and str(
             member["status"] or ""
         ) not in ("rejected", "expired", "superseded")
+        if active and _is_retired_agent(member_agent):
+            uninstalled_active.append((lid, member_agent))
+            continue
         if member["agent_id"] == new_agent_id:
             if active:
                 self_active.append(lid)
@@ -622,6 +639,9 @@ def _plan_updates_action(
         elif active:
             other_active.append(lid)
         # Other agents' inactive rows are not ours to touch or review.
+    if uninstalled_active:
+        first_lid, first_agent = uninstalled_active[0]
+        return ((), first_lid, f"target_agent_uninstalled:{first_agent}")
     retire = tuple(self_active)
     if other_active:
         return (retire, retire[0] if retire else other_active[0],

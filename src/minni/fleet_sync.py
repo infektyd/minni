@@ -297,7 +297,11 @@ def _grok_install_root() -> Optional[Path]:
     base = Path.home() / ".minni" / "plugin"
     entries: list[tuple[str, Path]] = []
     with contextlib.suppress(Exception):
+        from minni.wire.wired import is_host_uninstalled
+
         data = json.loads((base / "wired.json").read_text(encoding="utf-8"))
+        if is_host_uninstalled("grok-build", data):
+            return None
         entries = [
             (str(w.get("wired_at") or ""), Path(str(w.get("install_root"))))
             for w in data.get("wires", [])
