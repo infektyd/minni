@@ -23,6 +23,8 @@ import pytest
 
 from minni.afm_passes import harness_envelopes as he
 
+pytestmark = pytest.mark.gate
+
 CASES_PATH = Path(__file__).parent / "fixtures" / "harness_envelope_cases.json"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 

@@ -71,7 +71,6 @@ plugins/minni/tests/slice-g-hardening.test.mjs	home-path	/[U]sers/secret"	synthe
 plugins/minni/tests/team-harvest.test.mjs	home-path	/[U]sers/foo"	synthetic user in a harvest redaction test
 scripts/afm-minni-scenarios.mjs	home-path	User /[U]sers/operator keeps	synthetic user in an AFM scenario prompt
 src/minni/launchd/com.minni.minnid.plist.example	home-path	literal /[U]sers/<you>$	placeholder in the example plist's setup comment
-src/minni/minnid_runtime/redaction.py	home-path	[:|]/([U]sers|[h]ome)/\[\^ \\n\\r	regex/glob source, not a username
 tests/test_compact_distillation.py	home-path	/[U]sers/someone"	synthetic user in a distillation redaction test
 tests/test_r8_observability.py	home-path	/[U]sers/operator"	synthetic user in an observability redaction test
 tests/test_wire_claude_plugin.py	home-path	HOME like /[U]sers/Hakan the blob	synthetic non-ASCII-home fixture named in a test docstring
@@ -104,8 +103,6 @@ tests/test_recall_blackout_p0.py	plan-id	line-sha256:9917ec0cccdbbe95b8266a7a0d8
 bench/membench/scrub.py	token-anthropic	[s]k-ant-api03-([`<. ]|$)	the prefix named in scrub docs and comments, never followed by key chars
 bench/membench/scrub.py	token-github	[g]ithub_pat_(``|[ ]and similar|[[]A-Za-z0-9_[]][{]20,[}])	the prefix named in a docstring, a comment and the regex source
 bench/membench/scrub.py	private-key	``password=-----BEGIN RSA [P]RIVATE KEY-----	PEM header named in a comment about assignment values
-src/minni/minnid_runtime/redaction.py	token-anthropic	/ [s]k-ant-… [(]>=16 trailing key chars[)]	the prefix named in a redaction comment
-src/minni/minnid_runtime/redaction.py	token-github	re\.compile[(]r"\\b[g]ithub_pat_[[]A-Za-z0-9_[]][{]20,[}]	regex source of the redaction pattern
 plugins/minni/src/policy.ts	token-github	"\\\\b[g]ithub_pat_[[]A-Za-z0-9_[]][{]20,[}]",	regex source of the redaction pattern
 docs/contracts/POLICY.md	token-github	`[g]ithub_pat_…`	the prefix listed in the redaction coverage table
 docs/contracts/THREAT_MODEL.md	token-github	`[g]ithub_pat_`	the prefix listed in the threat model

@@ -18,6 +18,8 @@ import pytest
 
 import minni.minni_cli as minni_cli
 
+pytestmark = pytest.mark.gate
+
 
 class _FakeDaemonHandler(socketserver.StreamRequestHandler):
     """Answers ping/status/search the way minnid's health surface does."""

@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+pytestmark = pytest.mark.gate
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROMOTE_SCRIPT = REPO_ROOT / "scripts" / "promote-proven.sh"
 PRE_PUSH_HOOK = REPO_ROOT / ".githooks" / "pre-push"
@@ -63,15 +65,21 @@ def temp_git_repo(tmp_path: Path) -> Path:
     # `.gate-mutate` exists.
     makefile = repo / "Makefile"
     makefile.write_text(
-        ".PHONY: check gate-fast gate-fast-scope\n"
+        ".PHONY: check check-full gate-fast gate-full gate-fast-scope\n"
         "check:\n"
         "\t@bash scripts/promote-proven.sh --run-gate fast\n"
+        "check-full:\n"
+        "\t@bash scripts/promote-proven.sh --run-gate full\n"
         "gate-fast:\n"
         "\t@echo 'ran-make-check' >> .make-check-runs\n"
         "\t@if [ -f .gate-mutate ]; then echo mutated >> README.md; fi\n"
         "\t@test ! -f .gate-fail\n"
+        "gate-full:\n"
+        "\t@echo 'ran-make-check-full' >> .make-check-runs\n"
+        "\t@if [ -f .gate-mutate ]; then echo mutated >> README.md; fi\n"
+        "\t@test ! -f .gate-fail\n"
         "gate-fast-scope:\n"
-        "\t@echo 'unit fast scope, engine subset 2 files; full engine suite not run'\n",
+        "\t@echo 'unit fast scope, engine -m gate fast suite; full engine suite not run'\n",
         encoding="utf-8",
     )
     (repo / ".gitignore").write_text(".make-check-runs\n.gate-fail\n.gate-mutate\n", encoding="utf-8")
@@ -203,8 +211,8 @@ def test_receipts_come_only_from_a_real_passing_gate_run(temp_git_repo: Path) ->
         assert "unknown argument" in hand.stderr
         assert not receipt_path.exists()
 
-    # 2. --run-gate accepts only the `fast` tier
-    bad_tier = _run_script(temp_git_repo, "--run-gate", "full")
+    # 2. --run-gate accepts only `fast` or `full`
+    bad_tier = _run_script(temp_git_repo, "--run-gate", "bogus")
     assert bad_tier.returncode == 2
     assert not receipt_path.exists()
 
@@ -241,6 +249,41 @@ def test_receipts_come_only_from_a_real_passing_gate_run(temp_git_repo: Path) ->
     assert _run_script(temp_git_repo, "--check-receipt").returncode == 0
 
 
+def test_run_gate_full_stamps_full_tier_receipt(temp_git_repo: Path) -> None:
+    """--run-gate full runs `make gate-full` and stamps tier `full`, accepted by --check-receipt and --dry-run."""
+    receipt_path = temp_git_repo / ".git" / ".proven-shas"
+    runs_file = temp_git_repo / ".make-check-runs"
+
+    res = _run_script(temp_git_repo, "--run-gate", "full")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert runs_file.read_text(encoding="utf-8").splitlines() == ["ran-make-check-full"]
+    assert receipt_path.is_file()
+    assert _receipt_lines(temp_git_repo)[-1].split()[3] == "full"
+
+    check_ok = _run_script(temp_git_repo, "--check-receipt")
+    assert check_ok.returncode == 0, check_ok.stderr
+    assert "gate=full" in check_ok.stdout
+
+    dry = _run_script(temp_git_repo, "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "**Rootside receipt (full)**: full verification gate" in dry.stdout
+
+
+def test_real_makefile_gate_full_ignores_engine_pytest_env() -> None:
+    """ENGINE_PYTEST env var must not narrow `make gate-full` (would forge a tier=full receipt)."""
+    env = os.environ.copy()
+    env["ENGINE_PYTEST"] = "tests/test_obs.py -q"
+    res = subprocess.run(
+        ["make", "-C", str(REPO_ROOT), "-n", "gate-full"],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "tests/test_obs.py" not in res.stdout
+    assert "-m pytest tests -q" in res.stdout
+
+
 def test_dry_run_pr_body_states_the_real_receipt_scope(temp_git_repo: Path) -> None:
     """The promotion PR body must say which gate tier ran and its scope, not 'Verified clean'."""
     assert _stamp(temp_git_repo).returncode == 0
@@ -248,7 +291,8 @@ def test_dry_run_pr_body_states_the_real_receipt_scope(temp_git_repo: Path) -> N
     assert res.returncode == 0, res.stderr
     assert "Verified clean" not in res.stdout
     assert (
-        "**Rootside receipt (fast)**: unit fast scope, engine subset 2 files; full engine suite not run" in res.stdout
+        "**Rootside receipt (fast)**: unit fast scope, engine -m gate fast suite; full engine suite not run"
+        in res.stdout
     ), res.stdout
 
 

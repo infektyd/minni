@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.gate
+
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "scripts" / "python_version_gate.py"
 MAKE = shutil.which("make")

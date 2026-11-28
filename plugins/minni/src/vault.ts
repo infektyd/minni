@@ -23,6 +23,8 @@ import type { LearningQualityReport } from "./policy.js";
 import { filterSafeVaultResults } from "./task.js";
 import { DEFAULT_AGENT_ID, DEFAULT_VAULT_PATH } from "./config.js";
 import { durabilityOf, type DurabilityKind } from "./durability.js";
+import { READ_REGULAR_FLAGS, readRegularFileTextSync } from "./safe-fs.js";
+import { FileLockBusyError, withFileLock } from "./file-lock.js";
 import { stripHarnessBlocks } from "./prompt-class.js";
 // Type-only: use-report.ts imports FROM this module, so the runtime import
 // below is dynamic and function-scoped (same pattern as task.ts above).
@@ -179,6 +181,16 @@ export interface VaultSearchResult {
   /** Count of distinctive query terms covered by this note (when rank === "ups_gate"). */
   coveredDistinctive?: number;
 }
+
+/**
+ * Branded subtype of `VaultSearchResult` guaranteed to have passed the
+ * `privacyLevel === "safe"` gate (both authored frontmatter and heuristic
+ * defense-in-depth). Produced by `searchSafeVaultNotes` and
+ * `filterSafeVaultResults`.
+ */
+export type SafeVaultResult = VaultSearchResult & {
+  readonly __safeVaultBrand?: unique symbol;
+};
 
 const VAULT_DIRS = [
   "raw",
@@ -1752,11 +1764,7 @@ async function refuseSymlink(filePath: string, kind: "seed" | "append"): Promise
 }
 
 async function readRegularTextFile(filePath: string): Promise<string> {
-  const flags =
-    fs.constants.O_RDONLY |
-    (fs.constants.O_NOFOLLOW ?? 0) |
-    (fs.constants.O_NONBLOCK ?? 0);
-  const fh = await open(filePath, flags);
+  const fh = await open(filePath, READ_REGULAR_FLAGS);
   try {
     const st = await fh.stat();
     if (!st.isFile()) {
@@ -1827,67 +1835,11 @@ const VAULT_FILE_LOCK_TIMEOUT_MS = 2000;
  */
 const VAULT_FILE_LOCK_UNOWNED_GRACE_MS = 5000;
 
-type VaultFileLockOwner = { pid: number; nonce: string; createdAt: number };
-
-function parseVaultFileLockOwner(raw: string): VaultFileLockOwner | undefined {
-  try {
-    const parsed = JSON.parse(raw) as Partial<VaultFileLockOwner>;
-    if (
-      typeof parsed.pid === "number" &&
-      Number.isInteger(parsed.pid) &&
-      parsed.pid > 0 &&
-      typeof parsed.nonce === "string" &&
-      parsed.nonce.length > 0
-    ) {
-      return { pid: parsed.pid, nonce: parsed.nonce, createdAt: Number(parsed.createdAt) || 0 };
-    }
-  } catch {
-    // fall through: unparseable owner record
-  }
-  return undefined;
-}
-
-function vaultLockOwnerAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM: the pid exists but belongs to another user — still alive.
-    return !isErrno(error, "ESRCH");
-  }
-}
-
 /** Absolute path of the cross-process lock file guarding `filePath`. */
 export function vaultFileLockPath(filePath: string): string {
   const key = path.resolve(filePath.replace(/^~(?=$|\/)/, os.homedir()));
   const lockDigest = createHash("sha256").update(key).digest("hex").slice(0, 32);
   return path.join(os.tmpdir(), `minni-vlock-${lockDigest}.lock`);
-}
-
-/**
- * Break a lock file whose owner we just inspected as stale. Atomic
- * rename-to-tombstone, then verify the tombstone holds exactly the stale
- * record we inspected; if another process replaced the lock in between, its
- * fresh lock is put back (link fails rather than clobbering a newer one).
- */
-async function breakStaleVaultFileLock(lockPath: string, inspected: string): Promise<void> {
-  const tombstone = `${lockPath}.stale-${process.pid}-${randomBytes(6).toString("hex")}`;
-  try {
-    await rename(lockPath, tombstone);
-  } catch {
-    return; // someone else broke or released it first
-  }
-  let moved: string | undefined;
-  try {
-    moved = await readFile(tombstone, "utf8");
-  } catch {
-    moved = undefined;
-  }
-  if (moved !== inspected) {
-    // Not the stale owner we judged — a fresh lock slipped in. Restore it.
-    await fs.promises.link(tombstone, lockPath).catch(() => {});
-  }
-  await unlink(tombstone).catch(() => {});
 }
 
 export async function withVaultFileLock<T>(
@@ -1908,67 +1860,18 @@ export async function withVaultFileLock<T>(
 
   await previous.catch(() => {});
   const lockPath = vaultFileLockPath(filePath);
-  const ownerRecord = JSON.stringify({
-    pid: process.pid,
-    nonce: randomBytes(12).toString("hex"),
-    createdAt: Date.now(),
-  } satisfies VaultFileLockOwner);
-  let acquiredDisk = false;
   try {
-    const deadline = Date.now() + VAULT_FILE_LOCK_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      try {
-        const lfh = await open(lockPath, "wx", 0o600);
-        try {
-          await lfh.writeFile(ownerRecord, "utf8");
-        } catch (writeErr) {
-          await lfh.close().catch(() => {});
-          await unlink(lockPath).catch(() => {});
-          throw writeErr;
-        }
-        await lfh.close();
-        acquiredDisk = true;
-        break;
-      } catch (err) {
-        if (!isErrno(err, "EEXIST")) break;
-        try {
-          const raw = await readFile(lockPath, "utf8");
-          const owner = parseVaultFileLockOwner(raw);
-          let stale: boolean;
-          if (owner) {
-            // Same pid: in-process callers are serialized by vaultFileLocks,
-            // so a record carrying our pid is a crashed predecessor that
-            // reused it — stale once past the grace window.
-            stale =
-              owner.pid === process.pid
-                ? Date.now() - owner.createdAt > VAULT_FILE_LOCK_UNOWNED_GRACE_MS
-                : !vaultLockOwnerAlive(owner.pid);
-          } else {
-            const lst = await stat(lockPath);
-            stale = Date.now() - lst.mtimeMs > VAULT_FILE_LOCK_UNOWNED_GRACE_MS;
-          }
-          if (stale) {
-            await breakStaleVaultFileLock(lockPath, raw);
-            continue;
-          }
-        } catch {
-          continue; // vanished between open and read: retry the create
-        }
-        await new Promise((r) => setTimeout(r, 5));
-      }
+    return await withFileLock(lockPath, fn, {
+      timeoutMs: VAULT_FILE_LOCK_TIMEOUT_MS,
+      staleMs: VAULT_FILE_LOCK_UNOWNED_GRACE_MS,
+      pollMs: 5,
+    });
+  } catch (err) {
+    if (err instanceof FileLockBusyError) {
+      throw new Error(`timed out acquiring vault file lock: ${lockPath}`, { cause: err });
     }
-    if (!acquiredDisk) {
-      throw new Error(`timed out acquiring vault file lock: ${lockPath}`);
-    }
-    return await fn();
+    throw err;
   } finally {
-    if (acquiredDisk) {
-      // Only remove the lock if it is still ours (never another holder's).
-      const onDisk = await readFile(lockPath, "utf8").catch(() => undefined);
-      if (onDisk === ownerRecord) {
-        await unlink(lockPath).catch(() => {});
-      }
-    }
     releaseMem();
     if (vaultFileLocks.get(key) === tail) {
       vaultFileLocks.delete(key);
@@ -3321,8 +3224,7 @@ export function countVaultNotes(vaultPath: string): number | null {
   }
 }
 
-const DF_NOTE_READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const DF_NOTE_READ_FLAGS = READ_REGULAR_FLAGS;
 
 /**
  * One note's text for the DF recount, `title + "\n" + markdown` exactly as
@@ -3999,12 +3901,13 @@ function updateVaultSearchCacheOnWrite(
   cached.builtAtMs = Date.now();
 }
 
-export async function searchVaultNotes(
+async function searchVaultNotesInternal(
   vaultPath: string,
   query: string,
   limit = 5,
   agentId?: string | VaultSearchOptions,
   options: VaultSearchOptions = {},
+  filterSafe = false,
 ): Promise<VaultSearchResult[]> {
   const resolvedAgentId = typeof agentId === "string" ? agentId : undefined;
   const resolvedOptions =
@@ -4207,7 +4110,15 @@ export async function searchVaultNotes(
     );
   }
 
-  return scored.slice(0, limit).map(({ entry, score, gate }) => {
+  const toResult = ({
+    entry,
+    score,
+    gate,
+  }: {
+    entry: CachedVaultNoteEntry;
+    score: number;
+    gate?: UpsGateEvaluation;
+  }): VaultSearchResult => {
     const base: VaultSearchResult = {
       notePath: entry.notePath,
       relativePath: entry.relativePath,
@@ -4228,7 +4139,61 @@ export async function searchVaultNotes(
       base.coveredDistinctive = gate.coveredDistinctive;
     }
     return base;
-  });
+  };
+
+  if (!filterSafe) {
+    return scored.slice(0, limit).map(toResult);
+  }
+
+  // Filter-before-cap: walk scored candidates in rank order, dropping any
+  // non-safe note (authored frontmatter OR heuristic escalation via
+  // filterSafeVaultResults) BEFORE enforcing `limit`, so higher-scoring
+  // private/local-only notes can never crowd out safe matches.
+  const safeResults: SafeVaultResult[] = [];
+  for (const item of scored) {
+    if (safeResults.length >= limit) break;
+    if (item.entry.privacy !== undefined && item.entry.privacy !== "safe") {
+      continue;
+    }
+    const candidate = toResult(item);
+    const passed = filterSafeVaultResults([candidate]);
+    if (passed.length > 0) {
+      safeResults.push(passed[0]);
+    }
+  }
+  return safeResults;
+}
+
+export async function searchVaultNotes(
+  vaultPath: string,
+  query: string,
+  limit = 5,
+  agentId?: string | VaultSearchOptions,
+  options: VaultSearchOptions = {},
+): Promise<VaultSearchResult[]> {
+  return searchVaultNotesInternal(vaultPath, query, limit, agentId, options, false);
+}
+
+/**
+ * Model-facing vault search: scores candidates and filters to
+ * `privacyLevel === "safe"` (matching `filterSafeVaultResults`) BEFORE
+ * applying `limit`, eliminating private-note crowd-out.
+ */
+export async function searchSafeVaultNotes(
+  vaultPath: string,
+  query: string,
+  limit = 5,
+  agentId?: string | VaultSearchOptions,
+  options: VaultSearchOptions = {},
+): Promise<SafeVaultResult[]> {
+  return (await searchVaultNotesInternal(
+    vaultPath,
+    query,
+    limit,
+    agentId,
+    options,
+    true,
+  )) as SafeVaultResult[];
 }
 
 const BUILTIN_FAILURE_LESSONS_BY_HANDLE: Readonly<
@@ -4369,7 +4334,8 @@ function lookupHandleIndexRelPathSync(
   const tryIndexFile = (indexPath: string): string | null => {
     try {
       assertWriteTargetUnder(indexPath, vaultPath);
-      const raw = fs.readFileSync(indexPath, "utf8");
+      const raw = readRegularFileTextSync(indexPath);
+      if (raw === undefined) return null;
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
       const mapObj =
@@ -5817,11 +5783,7 @@ export function readLayer1BootFileSync(vaultPath: string): string | null {
   let fd: number | undefined;
   try {
     assertWriteTargetUnder(bootPath, vaultPath);
-    const flags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
-    fd = fs.openSync(bootPath, flags);
+    fd = fs.openSync(bootPath, READ_REGULAR_FLAGS);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size <= 0) return null;
     const cap = Math.min(st.size, LAYER1_SHELF_MAX_BYTES);

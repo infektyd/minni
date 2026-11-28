@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.gate
+
 sys.path.insert(0, os.path.dirname(__file__))
 
 # Hermetic principal setup for test integrity.

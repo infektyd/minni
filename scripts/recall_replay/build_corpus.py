@@ -24,6 +24,7 @@ from minni.afm_passes.harness_envelopes import (
     _to_units,
     classify_prompt_envelope,
 )
+from minni.redaction import redact_paths as _redact_paths
 from scripts.recall_replay.private_root import assert_under
 
 TEMPLATE_MIN_CHARS = 80
@@ -40,14 +41,6 @@ TEMPLATE_RULE_ID = "scheduled.template"
 _WHITESPACE_RUN_RE = re.compile(f"[{re.escape(TRIM_CHARS)}]+")
 _DIGITS_RE = re.compile(r"\d+")
 
-_ABS_PATH_RE = re.compile(
-    r"(?:/[U]sers/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]+)*"
-    r"|/[h]ome/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]+)*"
-    r"|/private/(?:tmp|var|etc)(?:/[^\s\"'`<>|]+)+"
-    r"|/var/folders(?:/[^\s\"'`<>|]+)+"
-    r"|/tmp/[A-Za-z0-9._-]+(?:/[^\s\"'`<>|]+)*)"
-)
-
 _AUDIT_HEADER_RE = re.compile(
     r"^##\s+\[(?P<ts>[^\]]+)\]\s+(?P<tool>[^|\n]+?)(?:\s*\|\s*(?P<summary>.*))?$"
 )
@@ -59,7 +52,8 @@ def redact_paths(text: str) -> str:
     """Replace absolute filesystem paths with ``<path>``."""
     if not isinstance(text, str) or not text:
         return ""
-    return _ABS_PATH_RE.sub("<path>", text)
+    redacted, _ = _redact_paths(text, path_placeholder="<path>", include_tmp=True)
+    return redacted
 
 
 def template_hash(text: str) -> str:

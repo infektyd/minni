@@ -370,3 +370,54 @@ test("harvest skip reasons from chain errors never carry auth material (structur
   assert.match(result[0].reason ?? "", /\[redacted/);
   assert.doesNotMatch(JSON.stringify({ inboxCalls, audits }), new RegExp(secret));
 });
+
+test("harvestEvidence scrubs secrets, Bearer tokens, JSON tokens, /home paths, and PEM keys from buildUserPrompt", async () => {
+  const capturedPrompts = [];
+  const skKey = "sk-" + "HARVESTTESTSECRET0123456789";
+  const armour = "-".repeat(5);
+  const privKind = "RSA " + "PRIVATE" + " KEY";
+  const pemBlock = `${armour}BEGIN ${privKind}${armour}\nMIIEharvestfakekeymaterial\n${armour}END ${privKind}${armour}`;
+
+  const callAfm = async (_system, user) => {
+    capturedPrompts.push(user);
+    return "LEARNING: keep credentials out of prompts";
+  };
+  const writeInbox = async (vaultPath, slug, payload) => ({
+    slug,
+    filePath: `${vaultPath}/inbox/${slug}.json`,
+    createdAt: "now",
+    payload: { slug, createdAt: "now", ...payload },
+  });
+  const audit = async () => undefined;
+
+  await harvestEvidence(
+    {
+      task: `Debug login password=hunter2harvest with Authorization: Bearer tok_9988776655`,
+      vaultPath: "/tmp/vault",
+      reports: [
+        {
+          agentId: "worker",
+          status: "completed",
+          summary: `Found ${skKey} and {"token": "json-harvest-secret-42"} in /home/someuser/app.env`,
+          evidence: [pemBlock],
+        },
+      ],
+    },
+    { callAfm, writeInbox, audit },
+  );
+
+  assert.equal(capturedPrompts.length, 1);
+  const prompt = capturedPrompts[0];
+  for (const leaked of [
+    "hunter2harvest",
+    "tok_9988776655",
+    skKey,
+    "json-harvest-secret-42",
+    "/home/someuser",
+    "MIIEharvestfakekeymaterial",
+  ]) {
+    assert.ok(!prompt.includes(leaked), `buildUserPrompt leaked ${leaked}: ${prompt}`);
+  }
+  assert.ok(prompt.includes("[REDACTED]"), `expected [REDACTED] in prompt: ${prompt}`);
+  assert.ok(prompt.includes("[local-path]"), `expected [local-path] in prompt: ${prompt}`);
+});

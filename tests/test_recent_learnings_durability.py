@@ -16,6 +16,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import pytest
+
+pytestmark = pytest.mark.gate
 
 sys.path.insert(0, os.path.dirname(__file__))
 

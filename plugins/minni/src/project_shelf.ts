@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -9,6 +9,7 @@ import {
   normalizeWorkspaceId,
 } from "./config.js";
 import { sessionStateKey } from "./recall-state.js";
+import { readRegularFileTextSync } from "./safe-fs.js";
 
 export const PROJECT_SHELF_MAX_CHARS = 2500;
 const GIT_STALENESS_TIMEOUT_MS = 300;
@@ -117,7 +118,8 @@ function readRepoMapIndex(homeDir: string, workspaceSlug: string): RepoMapIndexF
     return null;
   }
   try {
-    const raw = readFileSync(indexPath, "utf8");
+    const raw = readRegularFileTextSync(indexPath);
+    if (raw === undefined) return null;
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     return parsed as RepoMapIndexFile;
@@ -205,7 +207,8 @@ export function computeRepoMapCardStalenessNote(cardPath: string): string | null
     const wsDir = path.dirname(resolvedCard);
     const indexPath = path.join(wsDir, "_index.json");
     if (!existsSync(indexPath) || lstatSync(indexPath).isSymbolicLink()) return null;
-    const raw = readFileSync(indexPath, "utf8");
+    const raw = readRegularFileTextSync(indexPath);
+    if (raw === undefined) return null;
     const indexData = JSON.parse(raw) as RepoMapIndexFile;
     if (!indexData || typeof indexData !== "object") return null;
     const slug = path.basename(resolvedCard, path.extname(resolvedCard));

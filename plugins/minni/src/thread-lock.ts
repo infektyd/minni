@@ -1,10 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
 import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { readProcessStartMarker as readPortableProcessStartMarker } from "./config.js";
+import {
+  isProcessAlive as processAlive,
+  ownerLooksLive as sharedOwnerLooksLive,
+  readProcessStartMarker,
+} from "./file-lock.js";
 import { appendFileWithFsync } from "./vault.js";
+
+export { readProcessStartMarker };
 
 export const DEFAULT_WAIT_MS = 5_000;
 const DEFAULT_STALE_MS = 120_000;
@@ -68,69 +73,12 @@ function lockKey(planId: string): string {
   return createHash("sha256").update(planId).digest("hex").slice(0, 32);
 }
 
-function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/**
- * Process-start marker: Linux /proc/<pid>/stat field 22 (starttime) when /proc
- * exists, else the portable `ps -o lstart=` reading (config.ts) — macOS has no
- * /proc, and without this fallback PID-reuse detection was silently off there
- * (reality-bench seam 3). A host only ever produces one of the two formats for
- * all its processes, so markers stay comparable. Returns undefined when neither
- * source answers — callers then fall back to PID-only liveness (never steal a
- * live PID on age alone).
- */
-export function readProcessStartMarker(pid: number): string | undefined {
-  if (!Number.isInteger(pid) || pid <= 0) return undefined;
-  const fromProc = readProcStartMarker(pid);
-  if (fromProc !== undefined) return fromProc;
-  if (existsSync("/proc/self/stat")) return undefined;
-  return readPortableProcessStartMarker(pid);
-}
-
-function readProcStartMarker(pid: number): string | undefined {
-  try {
-    const raw = readFileSync(`/proc/${pid}/stat`, "utf8");
-    // comm may contain spaces/parens — starttime is field 22, which is index
-    // 19 among the fields after the closing ") " of (comm).
-    const close = raw.lastIndexOf(") ");
-    if (close < 0) return undefined;
-    const trailing = raw.slice(close + 2).trim().split(/\s+/);
-    const starttime = trailing[19];
-    if (!starttime || !/^\d+$/.test(starttime)) return undefined;
-    return starttime;
-  } catch {
-    return undefined;
-  }
-}
-
 function ownerLooksLive(
   owner: ThreadLockOwner,
   isProcessAlive: (pid: number) => boolean,
   getProcessStartMarker: (pid: number) => string | undefined,
 ): { live: boolean; reasonIfStale?: ThreadLockRecoveryReason } {
-  if (!isProcessAlive(owner.pid)) {
-    return { live: false, reasonIfStale: "stale_dead" };
-  }
-  // Live PID: compare start markers when both sides have one. Mismatch =
-  // PID reuse under a new incarnation → not the lock owner.
-  if (typeof owner.processStartMarker === "string" && owner.processStartMarker.length > 0) {
-    const liveMarker = getProcessStartMarker(owner.pid);
-    if (
-      typeof liveMarker === "string" &&
-      liveMarker.length > 0 &&
-      liveMarker !== owner.processStartMarker
-    ) {
-      return { live: false, reasonIfStale: "stale_pid_reuse" };
-    }
-  }
-  return { live: true };
+  return sharedOwnerLooksLive(owner, isProcessAlive, getProcessStartMarker);
 }
 
 async function sleep(ms: number): Promise<void> {

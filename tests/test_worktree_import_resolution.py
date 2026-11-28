@@ -30,6 +30,9 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
+import pytest
+
+pytestmark = pytest.mark.gate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REPO_SRC = (REPO_ROOT / "src").resolve()

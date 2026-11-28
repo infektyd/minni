@@ -5,10 +5,11 @@
 #   --attest | --prove          Run rootside attestation pipeline on HEAD and write .git/.proven-shas receipt
 #   --check-receipt             Verify clean tree, hygiene guards, and fresh (<PROVEN_TTL_SECONDS) receipt for HEAD^{tree}
 #   --verify-receipt            Alias for --check-receipt
-#   --run-gate fast             Run the repo's fast gate body (`make gate-fast`) and stamp HEAD^{tree} with
-#                               tier `fast` ONLY if it exits 0 on a tree that was clean and unchanged
-#                               before and after (this is what `make check` calls). Receipts can only
-#                               come from a real gate run; there is no hand-stamping mode.
+#   --run-gate fast|full        Run the repo's gate body (`make gate-fast` or `make gate-full`) and stamp
+#                               HEAD^{tree} with tier `fast` or `full` ONLY if it exits 0 on a tree that
+#                               was clean and unchanged before and after (called by `make check` and
+#                               `make check-full`). Receipts can only come from a real gate run; there is
+#                               no hand-stamping mode.
 #   --dry-run                   Run Step (a) rootside verification/attestation and print exact Step (b)-(d) commands
 #   --promote (or no flag)      Execute full 4-step rootside-proven promotion to remote base branch
 #
@@ -36,7 +37,7 @@ while [ $# -gt 0 ]; do
       ;;
     --run-gate)
       MODE="run-gate"
-      RUN_GATE_TIER="${2:?--run-gate requires a tier (fast)}"
+      RUN_GATE_TIER="${2:?--run-gate requires a tier (fast or full)}"
       shift 2
       ;;
     --run-gate=*)
@@ -308,16 +309,22 @@ detect_and_run_gate() {
   LAST_GATE_LABEL="$gate_label"
 }
 
-# ── Mode: --run-gate fast ───────────────────────────────────────────────────
-# The only way `make check` stamps a receipt: run the gate body here, and stamp
-# tier `fast` only when it passed on a clean tree that did not change under it.
+# ── Mode: --run-gate fast|full ──────────────────────────────────────────────
+# The only way `make check` / `make check-full` stamps a receipt: run the gate
+# body here, and stamp tier `fast` or `full` only when it passed on a clean
+# tree that did not change under it.
 if [ "$MODE" = "run-gate" ]; then
-  if [ "$RUN_GATE_TIER" != "fast" ]; then
-    echo "[promote-proven] ERROR: --run-gate supports only 'fast' (got '${RUN_GATE_TIER}')." >&2
-    exit 2
-  fi
-  if ! has_make_target gate-fast; then
-    echo "[promote-proven] ERROR: --run-gate fast needs a 'gate-fast' target in the Makefile." >&2
+  gate_target=""
+  case "$RUN_GATE_TIER" in
+    fast) gate_target="gate-fast" ;;
+    full) gate_target="gate-full" ;;
+    *)
+      echo "[promote-proven] ERROR: --run-gate supports only 'fast' or 'full' (got '${RUN_GATE_TIER}')." >&2
+      exit 2
+      ;;
+  esac
+  if ! has_make_target "$gate_target"; then
+    echo "[promote-proven] ERROR: --run-gate ${RUN_GATE_TIER} needs a '${gate_target}' target in the Makefile." >&2
     exit 2
   fi
   check_not_symlink
@@ -327,20 +334,20 @@ if [ "$MODE" = "run-gate" ]; then
   pre_commit="$(git rev-parse HEAD)"
 
   set +e
-  run_gate_cmd "make gate-fast"
+  run_gate_cmd "make ${gate_target}"
   gate_rc=$?
   set -e
   if [ "$gate_rc" -ne 0 ]; then
-    echo "[promote-proven] fast gate FAILED (exit ${gate_rc}); no receipt stamped." >&2
+    echo "[promote-proven] ${RUN_GATE_TIER} gate FAILED (exit ${gate_rc}); no receipt stamped." >&2
     exit "$gate_rc"
   fi
 
   post_tree="$(git rev-parse "HEAD^{tree}")"
   if [ "$pre_clean" -eq 1 ] && is_working_tree_clean && [ "$pre_tree" = "$post_tree" ]; then
-    write_receipt_atomic "$pre_tree" "$pre_commit" "fast"
-    echo "[promote-proven] fast gate passed; stamped receipt for tree ${pre_tree} (commit ${pre_commit:0:8}, tier=fast)."
+    write_receipt_atomic "$pre_tree" "$pre_commit" "$RUN_GATE_TIER"
+    echo "[promote-proven] ${RUN_GATE_TIER} gate passed; stamped receipt for tree ${pre_tree} (commit ${pre_commit:0:8}, tier=${RUN_GATE_TIER})."
   else
-    echo "[promote-proven] fast gate passed, but the working tree was dirty or changed during the run; no receipt stamped."
+    echo "[promote-proven] ${RUN_GATE_TIER} gate passed, but the working tree was dirty or changed during the run; no receipt stamped."
   fi
   exit 0
 fi

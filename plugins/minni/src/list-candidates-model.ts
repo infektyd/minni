@@ -1,4 +1,4 @@
-import os from "node:os";
+import { redactValue } from "./redaction.js";
 
 /** Drain-queue default. Omitting status used to SELECT every status. */
 export const LIST_CANDIDATES_DEFAULT_STATUS = "proposed";
@@ -47,45 +47,11 @@ export function drainStatusForModel(status: string | undefined): string {
  *  `[REDACTED]` where the daemon emits `[REDACTED_PATH]` / `key=[REDACTED]` /
  *  `[REDACTED]` — same redaction, different path token. */
 export function redactLocalValue(value: unknown): unknown {
-  if (typeof value === "string") {
-    const home = os.homedir().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return value
-      .replace(/\/Users\/[^\s"',)]+/g, "[local-path]")
-      .replace(/\/home\/[^\s"',)]+/g, "[local-path]")
-      .replace(/\/Volumes\/[^\s"',)]+/g, "[local-path]")
-      .replace(/\/private\/[^\s"',)]+/g, "[local-path]")
-      .replace(new RegExp(home + "[^\\s\"',)]*", "g"), "[local-path]")
-      .replace(/\/tmp\/sov(?:ereign|rd)\.sock\b/g, "[local-path]")
-      .replace(/[^\s"',)]+\.fmadapter\b/g, "[local-path]")
-      .replace(
-        /\b(api[_-]?key|password|secret|credential|private[_ -]?key|bearer|access[_-]?token|refresh[_-]?token|token)\b\s*[:=]\s*[^\s,;<>"']+/gi,
-        (_match, key: string) => `${key}=[REDACTED]`,
-      )
-      .replace(
-        /("?)(api[_-]?key|password|secret|credential|private[_ -]?key)\1\s*:\s*"[^"]+"/gi,
-        (_match, _quote: string, key: string) => `${key}=[REDACTED]`,
-      )
-      .replace(
-        /("?)(bearer|access[_-]?token|refresh[_-]?token|token)\1\s*:\s*"[^"]+"/gi,
-        (_match, _quote: string, key: string) => `${key}=[REDACTED]`,
-      )
-      .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]")
-      .replace(/\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]")
-      .replace(new RegExp(["\\bgithub", "_pat_[A-Za-z0-9_]{20,}\\b"].join(""), "g"), "[REDACTED]")
-      .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]")
-      .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED]")
-      .replace(
-        /-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----/gs,
-        "[REDACTED]",
-      );
-  }
-  if (Array.isArray(value)) return value.map(redactLocalValue);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactLocalValue(item)]),
-    );
-  }
-  return value;
+  return redactValue(value, {
+    pathPlaceholder: "[local-path]",
+    includeHomeDir: true,
+    includeLegacySocket: true,
+  }).value;
 }
 
 /** Shared-gate failures return from MCP before jsonRpc. Redact the same

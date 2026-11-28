@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { stat, readdir } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -25,15 +25,13 @@ import {
   ensureVault,
   recordAudit,
   resolveSafeVaultHandleNote,
-  searchVaultNotes,
+  searchSafeVaultNotes,
   vaultExists,
   writeInbox,
 } from "./vault.js";
 import type { VaultSearchResult } from "./vault.js";
 import { durabilityOf } from "./durability.js";
-// Runtime-only use (inside recallMemory), so the task.ts <-> daemon_transport.ts
-// module cycle is safe — same pattern as vault.ts importing this helper.
-import { filterSafeVaultResults } from "./task.js";
+import { readRegularFileSync } from "./safe-fs.js";
 import { readSessionHandle, sessionStateKey, vaultHandleForPath } from "./recall-state.js";
 
 export interface JsonResult<T = unknown> {
@@ -461,8 +459,9 @@ export function isRecallNoiseLastEnabled(vaultPath?: string): boolean {
   try {
     const flagsPath = path.join(vaultPath, ".runtime", "flags.json");
     assertWriteTargetUnder(flagsPath, vaultPath);
-    const raw = readFileSync(flagsPath, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const readResult = readRegularFileSync(flagsPath, { maxBytes: 64 * 1024 });
+    if (!readResult.ok) return true;
+    const parsed = JSON.parse(readResult.text) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       if (parsed.MINNI_RECALL_NOISE_LAST === "off") return false;
       if (parsed.MINNI_RECALL_NOISE_LAST === "on") return true;
@@ -534,8 +533,6 @@ export interface TransportConfigLike {
   recallTimeoutMs?: number;
 }
 
-const RECALL_FALLBACK_OVERFETCH_MULTIPLIER = 3;
-
 export async function recallMemory(
   inputOrConfig: RecallMemoryInput | TransportConfigLike,
   requesterOrInput?: JsonRpcRequester | RecallMemoryInput,
@@ -595,22 +592,17 @@ export async function recallMemory(
       results: partitionRecallResultsNoiseLast(res.data.results),
     };
   } else if (!res.ok && effectiveVaultPath && isSharedGateUnavailable(res.error)) {
-    // SEC-006: the offline fallback feeds the same model-facing surfaces as a
-    // daemon recall (minni_recall text, hook pointers, subagent briefs), so it
-    // must apply the same privacy gate. searchVaultNotes only drops `blocked`;
-    // `private`/`local-only` (authored or heuristic) must never leave here.
-    // Over-fetch, filter, THEN cap — capping first would let private notes
-    // crowd safe ones out of the window (mirrors server.ts minni_recall).
+    // SEC-006: searchSafeVaultNotes filters to privacyLevel === "safe" BEFORE
+    // applying the limit cap, so private/local-only notes can never leak or
+    // crowd out lower-scoring safe notes in the offline fallback.
     const fallbackCap = input.limit ?? 5;
-    const vaultHits = filterSafeVaultResults(
-      await searchVaultNotes(
-        effectiveVaultPath,
-        input.query,
-        fallbackCap * RECALL_FALLBACK_OVERFETCH_MULTIPLIER,
-        undefined,
-        { rank: noiseLast ? "noise_last" : "legacy" },
-      ),
-    ).slice(0, fallbackCap);
+    const vaultHits = await searchSafeVaultNotes(
+      effectiveVaultPath,
+      input.query,
+      fallbackCap,
+      undefined,
+      { rank: noiseLast ? "noise_last" : "legacy" },
+    );
     return {
       ok: true,
       source: "vault-fallback",

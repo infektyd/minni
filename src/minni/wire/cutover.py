@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from minni.redaction import redact_secrets
 from minni.wire.containers import (
     CurrentFlipState,
     SubtreeSwapRecord,
@@ -697,8 +698,39 @@ def _validate_scratch_containers(
     return True, "ok"
 
 
+def _check_catalog_launcher_files(home: Path) -> list[tuple[str, Path, str]]:
+    """Verify every catalog host's non-node wrapper launcher exists and is executable (file-only, no node exec)."""
+    failures: list[tuple[str, Path, str]] = []
+    seen: set[tuple[str, Path]] = set()
+    for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        for surf in hspec.get("surfaces", []):
+            if not isinstance(surf, dict):
+                continue
+            if surf.get("kind") not in ("mcp_json", "mcp_toml", "mcp_view_mirrors"):
+                continue
+            raw_cmd = str(surf.get("command") or "node")
+            expanded_cmd = expand_for_home(raw_cmd, home=home)
+            if expanded_cmd == "node":
+                continue
+            cmd_path = Path(expanded_cmd)
+            key = (host_id, cmd_path)
+            if key in seen:
+                continue
+            seen.add(key)
+            if not cmd_path.is_file() or not os.access(cmd_path, os.X_OK):
+                failures.append((host_id, cmd_path, "missing_or_non_executable_launcher"))
+    return failures
+
+
 def _probe_catalog_host_launchers(vdir: Path, home: Path) -> tuple[bool, str]:
     """Probe catalog host wrapper launchers (`command` / `args_prefix` / `MINNI_AGENT_ID`) across all catalog surfaces (P1-4)."""
+    file_failures = _check_catalog_launcher_files(home)
+    if file_failures:
+        host_id, cmd_path, _reason = file_failures[0]
+        return (
+            False,
+            f"catalog launcher probe failed for {host_id} ({cmd_path}): wrapper missing or not executable",
+        )
     probed: set[tuple[str, tuple[str, ...], str]] = set()
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
         agent_id = str(hspec.get("agent_id") or host_id)
@@ -715,13 +747,6 @@ def _probe_catalog_host_launchers(vdir: Path, home: Path) -> tuple[bool, str]:
             raw_cmd = str(surf.get("command") or "node")
             expanded_cmd = expand_for_home(raw_cmd, home=home)
             raw_prefix = [expand_for_home(str(a), home=home) for a in (surf.get("args_prefix") or [])]
-            if expanded_cmd != "node":
-                cmd_path = Path(expanded_cmd)
-                if not cmd_path.is_file() or not os.access(cmd_path, os.X_OK):
-                    return (
-                        False,
-                        f"catalog launcher probe failed for {host_id} ({expanded_cmd}): wrapper missing or not executable",
-                    )
             key = (
                 expanded_cmd,
                 tuple(raw_prefix),
@@ -1153,29 +1178,6 @@ _SENSITIVE_KEY_RE = re.compile(
 _SENSITIVE_ARG_FLAG_RE = re.compile(
     r"(?i)^(--?(?:token|api[-_]?key|secret|password|passwd|credential|auth|bearer|header)|-e|--env)$"
 )
-_TOKEN_PREFIX_RE = re.compile(
-    r"(?:"
-    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"
-    r"|\b(?:gh[pousr])_[A-Za-z0-9]{12,}"
-    r"|\bgithub[_]pat[_][A-Za-z0-9_]{12,}"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|\bgl[p]at-[A-Za-z0-9_-]{10,}"
-    r"|\bAIza[A-Za-z0-9_-]{20,}"
-    r"|\b(?:npm|pypi)[_-][A-Za-z0-9_-]{12,}"
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
-    r")"
-)
-_BEARER_BASIC_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
-_INLINE_SENSITIVE_KV_RE = re.compile(
-    r"(?i)(--?(?:token|api[-_]?key|secret|password|passwd|credential|auth|bearer)[=:])(\S+)"
-)
-_URL_QUERY_SENSITIVE_RE = re.compile(
-    r"(?i)([?&](?:token|api[-_]?key|secret|password|passwd|credential|auth|key|access_token)=)([^&#\s]+)"
-)
-_ENV_ASSIGN_SENSITIVE_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*=)(\S+)"
-)
 
 
 def _default_repo_root() -> Path | None:
@@ -1357,12 +1359,7 @@ def _install_staged_payload_to_home(
 
 def _redact_string(val: str) -> str:
     """Redact token-shaped substrings, credentials, and sensitive inline assignments within a string."""
-    out = _BEARER_BASIC_RE.sub(r"\1 <REDACTED>", val)
-    out = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", out)
-    out = _INLINE_SENSITIVE_KV_RE.sub(r"\1<REDACTED>", out)
-    out = _URL_QUERY_SENSITIVE_RE.sub(r"\1<REDACTED>", out)
-    out = _ENV_ASSIGN_SENSITIVE_RE.sub(r"\1<REDACTED>", out)
-    out = _TOKEN_PREFIX_RE.sub("<REDACTED>", out)
+    out, _ = redact_secrets(val, secret_placeholder="<REDACTED>", include_cli_forms=True)
     return out
 
 
@@ -1720,6 +1717,7 @@ def _build_dry_run_plan_with_ref(
             "would_abort": would_abort,
             "findings": stale_findings,
             "stale_locks": stale_findings,
+            "probes_not_run": ["scratch_containers", "behavioral_probe"],
             "gc": {
                 "would-prune": [],
                 "would-keep": [],
@@ -1761,6 +1759,21 @@ def _build_dry_run_plan_with_ref(
             if not should_converge:
                 _record_surface(host, kind, cfg_path, "would-skip", reason="no_delta (host root absent)")
                 continue
+            if (cfg_path.is_symlink() and not cfg_path.exists()) or (cfg_path.exists() and not cfg_path.is_dir()):
+                abort_reason = (
+                    "broken_container_symlink"
+                    if cfg_path.is_symlink() and not cfg_path.exists()
+                    else "non_directory_container_surface"
+                )
+                _record_surface(
+                    host,
+                    kind,
+                    cfg_path,
+                    "would_abort",
+                    diff={"before": {"error": abort_reason}, "after": after_entry, "reasons": [abort_reason]},
+                    reason=abort_reason,
+                )
+                continue
             has_c_delta = _container_has_delta(cfg_path, ref_vdir, base_semver)
             if not has_c_delta:
                 _record_surface(host, kind, cfg_path, "would-skip", reason="no_delta")
@@ -1793,6 +1806,20 @@ def _build_dry_run_plan_with_ref(
             claude_plugins_dir = home / ".claude" / "plugins"
             mkt_root = claude_plugins_dir / "marketplaces" / "minni-local"
             mkt_plugin_dir = mkt_root / "plugins" / "minni"
+            if (cfg_path.exists() or cfg_path.is_symlink()) and not cfg_path.is_file():
+                _record_surface(
+                    host,
+                    kind,
+                    cfg_path,
+                    "would_abort",
+                    diff={
+                        "before": {"error": "non_regular_or_broken_symlink"},
+                        "after": None,
+                        "reasons": ["broken_or_non_regular_surface"],
+                    },
+                    reason="broken_or_non_regular_surface",
+                )
+                continue
             exists = cfg_path.is_file()
             should_converge = exists or claude_plugins_dir.is_dir() or mkt_root.exists()
             expected_install = str(mkt_plugin_dir)
@@ -1955,7 +1982,7 @@ def _build_dry_run_plan_with_ref(
                     "after": _redact_minni_entry(after_entry),
                     "reasons": ["broken_or_non_regular_surface"],
                 }
-                _record_surface(host, kind, cfg_path, "would-write", diff=diff_obj, reason="broken_or_non_regular_surface")
+                _record_surface(host, kind, cfg_path, "would_abort", diff=diff_obj, reason="broken_or_non_regular_surface")
                 continue
             try:
                 raw_text = cfg_path.read_text(encoding="utf-8")
@@ -2028,7 +2055,18 @@ def _build_dry_run_plan_with_ref(
             _record_surface(host, kind, cfg_path, "would-skip", reason="no_delta (surface absent)")
             continue
         if not cfg_path.is_file():
-            _record_surface(host, kind, cfg_path, "would-write", reason="broken_or_non_regular_surface")
+            _record_surface(
+                host,
+                kind,
+                cfg_path,
+                "would_abort",
+                diff={
+                    "before": {"error": "non_regular_or_broken_symlink"},
+                    "after": None,
+                    "reasons": ["broken_or_non_regular_surface"],
+                },
+                reason="broken_or_non_regular_surface",
+            )
             continue
         try:
             raw_text = cfg_path.read_text(encoding="utf-8")
@@ -2132,6 +2170,16 @@ def _build_dry_run_plan_with_ref(
                 archive_dest=_preview_archive_dest(cfg_path),
             )
 
+    for launcher_host, launcher_path, launcher_reason in _check_catalog_launcher_files(home):
+        _record_surface(
+            launcher_host,
+            "launcher_wrapper",
+            launcher_path,
+            "would_abort",
+            diff={"before": {"error": launcher_reason}, "after": None, "reasons": [launcher_reason]},
+            reason=launcher_reason,
+        )
+
     if would_abort:
         abort_items = ", ".join(f"{a.get('host')}:{a.get('path')}" for a in would_abort)
         empty_gc_post: dict[str, Any] = {
@@ -2161,6 +2209,7 @@ def _build_dry_run_plan_with_ref(
             "would_abort": would_abort,
             "findings": stale_findings,
             "stale_locks": stale_findings,
+            "probes_not_run": ["scratch_containers", "behavioral_probe"],
             "gc": {
                 "would-prune": [],
                 "would-keep": [],
@@ -2252,6 +2301,7 @@ def _build_dry_run_plan_with_ref(
         "would_abort": would_abort,
         "findings": stale_findings,
         "stale_locks": stale_findings,
+        "probes_not_run": ["scratch_containers", "behavioral_probe"],
         "gc": {
             "would-prune": list(gc_out.would_prune),
             "would-keep": would_keep_paths,

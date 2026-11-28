@@ -19,6 +19,8 @@ import pytest
 
 from minni import durability as dur
 
+pytestmark = pytest.mark.gate
+
 CASES_PATH = Path(__file__).parent / "fixtures" / "durability_cases.json"
 CASES = json.loads(CASES_PATH.read_text(encoding="utf-8"))
 

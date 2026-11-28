@@ -28,6 +28,8 @@ from scripts.recall_replay.replay import (
     write_replay_report,
 )
 
+pytestmark = pytest.mark.gate
+
 
 def _make_campaign_audit_fixture() -> dict[str, Any]:
     """Synthetic fixture mirroring the 18-learning, 52-surfacing (29 visible, 23 invisible) audit."""

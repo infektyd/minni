@@ -2,6 +2,9 @@ import json
 import logging
 import os
 import sys
+import pytest
+
+pytestmark = pytest.mark.gate
 
 sys.path.insert(0, os.path.dirname(__file__))
 

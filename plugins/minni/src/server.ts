@@ -38,7 +38,6 @@ import {
 import {
   buildHandoffPacket,
   extractScarTissue,
-  filterSafeVaultResults,
   type ScarTissueEntry,
 } from "./task.js";
 import {
@@ -62,7 +61,7 @@ import {
 import {
   auditTail,
   recordAudit,
-  searchVaultNotes,
+  searchSafeVaultNotes,
   vaultFirstLearn,
 } from "./vault.js";
 import { wrapEnvelope } from "./agent_envelope.js";
@@ -97,11 +96,6 @@ import { useStatusBlock } from "./use-report.js";
 
 export { MINNI_INSTRUCTIONS };
 
-// #339: searchVaultNotes reads/scores/snippets every markdown file in the
-// vault's wiki tree regardless of `limit` — the limit is a post-scoring
-// slice only, so asking for more than the final cap costs nothing extra.
-const VAULT_SEARCH_OVERFETCH_MULTIPLIER = 3;
-
 // §4.5 (P1-3, N4): Keep an open read-only file descriptor to resolved server.js
 // for the lifetime of the process so `lsof -Fn -p <pid>` deterministically lists
 // the loaded version directory, and write a runtime lease file in
@@ -114,6 +108,7 @@ const pinFd = openSync(selfRealpath, "r");
 function resolveServerGitSha(verRoot: string): string {
   for (const rel of ["payload-manifest.json", "dist/build-manifest.json"]) {
     try {
+      // eslint-disable-next-line no-restricted-syntax -- trusted package/build manifest
       const parsed = JSON.parse(readFileSync(path.join(verRoot, rel), "utf8")) as Record<string, unknown>;
       if (typeof parsed.git_sha === "string" && parsed.git_sha) {
         return parsed.git_sha;
@@ -287,6 +282,7 @@ function threadWorkerErrorResult(
 const server = new McpServer(
   {
     name: "minni",
+    // eslint-disable-next-line no-restricted-syntax -- trusted package/build manifest
     version: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version,
   },
   { instructions: MINNI_INSTRUCTIONS },
@@ -342,15 +338,13 @@ server.registerTool(
     const vaultResultCap = Math.min(limit ?? 5, 8);
     const noiseLast = isRecallNoiseLastEnabled(DEFAULT_VAULT_PATH);
     const vaultResults = !identityDenied && shouldPrescanVault(daemonOk, includeVault !== false, daemonEmpty)
-      ? filterSafeVaultResults(
-          await searchVaultNotes(
-            DEFAULT_VAULT_PATH,
-            query,
-            vaultResultCap * VAULT_SEARCH_OVERFETCH_MULTIPLIER,
-            undefined,
-            { rank: noiseLast ? "noise_last" : "legacy" },
-          ),
-        ).slice(0, vaultResultCap)
+      ? await searchSafeVaultNotes(
+          DEFAULT_VAULT_PATH,
+          query,
+          vaultResultCap,
+          undefined,
+          { rank: noiseLast ? "noise_last" : "legacy" },
+        )
       : [];
     const degradeText = await recallCrossAgentDegrade(
       { query, layer, limit, workspaceId: effectiveWorkspaceId, agentId: DEFAULT_AGENT_ID },

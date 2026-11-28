@@ -3,6 +3,7 @@ import { mkdir, open, readFile, readdir, rename, rm, unlink, writeFile } from "n
 import path from "node:path";
 
 import { isLiveMatchingProcess } from "./config.js";
+import { FileLockBusyError, isProcessAlive, withDirLock } from "./file-lock.js";
 import { inboxPrincipalForVaultPath } from "./hook-utils.js";
 import { GROK_WORKER_START } from "./thread-host-dispatch.js";
 import { assertWriteTargetUnder } from "./vault.js";
@@ -637,13 +638,7 @@ function hasValidHostPid(pid: unknown): pid is number {
 }
 
 function isProcessLiveForRelayLock(pid: number): boolean {
-  if (!hasValidHostPid(pid)) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
+  return hasValidHostPid(pid) && isProcessAlive(pid);
 }
 
 export async function withRelayStoreLock<T>(
@@ -657,70 +652,35 @@ export async function withRelayStoreLock<T>(
   const currentGate = new Promise<void>((resolve) => {
     releaseInProcess = resolve;
   });
-  inProcessRelayLocks.set(
-    resolvedVault,
-    prior.then(() => currentGate, () => currentGate),
-  );
+  const tail = prior.then(() => currentGate, () => currentGate);
+  inProcessRelayLocks.set(resolvedVault, tail);
   await prior.catch(() => {});
 
   const dir = relayDir(vaultPath);
   const lockDir = path.join(dir, "cursors.lock");
-  const ownerPath = path.join(lockDir, "owner.json");
   const timeoutMs =
     typeof options?.timeoutMs === "number" &&
     Number.isFinite(options.timeoutMs) &&
     options.timeoutMs > 0
       ? options.timeoutMs
       : RELAY_LOCK_TIMEOUT_MS;
-  let acquired = false;
   try {
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    assertWriteTargetUnder(lockDir, vaultPath);
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        await mkdir(lockDir, { mode: 0o700 });
-        acquired = true;
-        await writeFile(
-          ownerPath,
-          JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
-          { encoding: "utf8", mode: 0o600 },
-        ).catch(() => {});
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-          throw err;
-        }
-        try {
-          const rawOwner = JSON.parse(await readFile(ownerPath, "utf8")) as {
-            pid?: number;
-            acquiredAt?: string;
-          };
-          const ownerDead =
-            typeof rawOwner.pid === "number" && !isProcessLiveForRelayLock(rawOwner.pid);
-          const ageMs = rawOwner.acquiredAt
-            ? Date.now() - Date.parse(rawOwner.acquiredAt)
-            : 0;
-          if (ownerDead || (Number.isFinite(ageMs) && ageMs > RELAY_LOCK_STALE_MS)) {
-            await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-            continue;
-          }
-        } catch {
-          // Owner file still being written or unreadable; wait briefly.
-        }
-        const jitterMs = 10 + Math.floor(Math.random() * 15);
-        await new Promise((r) => setTimeout(r, jitterMs));
-      }
+    return await withDirLock(lockDir, fn, {
+      timeoutMs,
+      staleMs: RELAY_LOCK_STALE_MS,
+      pollMs: 15,
+      checkTarget: (target) => assertWriteTargetUnder(target, vaultPath),
+    });
+  } catch (err) {
+    if (err instanceof FileLockBusyError) {
+      throw new Error(`Timed out acquiring thread relay store lock: ${lockDir}`, { cause: err });
     }
-    if (!acquired) {
-      throw new Error(`Timed out acquiring thread relay store lock: ${lockDir}`);
-    }
-    return await fn();
+    throw err;
   } finally {
-    if (acquired) {
-      await rm(lockDir, { recursive: true, force: true }).catch(() => {});
-    }
     releaseInProcess();
+    if (inProcessRelayLocks.get(resolvedVault) === tail) {
+      inProcessRelayLocks.delete(resolvedVault);
+    }
   }
 }
 

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import uuid
 from dataclasses import dataclass
@@ -609,6 +610,44 @@ def handle_daemon_handoff(params: dict, request_id: Any, context: HandoffContext
         }, request_id)
 
 
+_HANDOFF_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+)
+_MAX_HANDOFF_PACKET_BYTES = 4 * 1024 * 1024
+
+
+def _read_regular_handoff_text(path: Path, max_bytes: int = _MAX_HANDOFF_PACKET_BYTES) -> Optional[str]:
+    """Read a regular UTF-8 handoff file without following symlinks or blocking on FIFOs."""
+    fd: Optional[int] = None
+    try:
+        fd = os.open(str(path), _HANDOFF_READ_FLAGS)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        remaining = st.st_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        if len(raw) > max_bytes:
+            return None
+        return raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def iter_handoff_files(agent_id: Optional[str] = None, *, context: HandoffContext | None = None):
     agent_vault_fn = context.agent_vault if context is not None else agent_vault
     known_agent_vaults_fn = context.known_agent_vaults if context is not None else known_agent_vaults
@@ -626,9 +665,12 @@ def iter_handoff_files(agent_id: Optional[str] = None, *, context: HandoffContex
             if not directory.exists():
                 continue
             for path in sorted(directory.glob("*.json")):
+                raw_text = _read_regular_handoff_text(path)
+                if raw_text is None:
+                    continue
                 try:
-                    packet = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
+                    packet = json.loads(raw_text)
+                except json.JSONDecodeError:
                     continue
                 if not isinstance(packet, dict):
                     continue

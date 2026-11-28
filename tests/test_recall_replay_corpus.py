@@ -21,6 +21,8 @@ from scripts.recall_replay.build_corpus import (
 )
 from scripts.recall_replay.private_root import PrivateRootError
 
+pytestmark = pytest.mark.gate
+
 
 def test_delivery_class_tagging() -> None:
     assert (
