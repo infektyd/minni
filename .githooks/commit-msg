@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Minni commit-msg hook.
+#
+# 1. Strips harness-injected session-URL trailers (e.g. Claude Code's automatic
+#    session trailer) in place so public commits never carry private session
+#    links without breaking automated commit flows.
+# 2. Fails closed if any remaining non-comment line contains a session URL or
+#    the local operator's home path.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# Escape hatch:           MINNI_SKIP_HOOKS=1 git commit ...
+
+if [ -x "$HOME/.config/git/hooks/commit-msg" ]; then
+  "$HOME/.config/git/hooks/commit-msg" "$@" || exit 1
+fi
+
+set -euo pipefail
+
+if [ "${MINNI_SKIP_HOOKS:-0}" = "1" ]; then
+  echo "[commit-msg] MINNI_SKIP_HOOKS=1 — skipping commit-msg hygiene guard." >&2
+  exit 0
+fi
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  exit 0
+fi
+
+/usr/bin/python3 - "$msg_file" <<'PY'
+from __future__ import annotations
+
+import os
+import pwd
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+msg_path = Path(sys.argv[1])
+original = msg_path.read_text(encoding="utf-8")
+
+# Bracketed character classes keep this hook source self-clean under
+# scripts/check-public-content.sh.
+trailer_re = re.compile(r"(?i)^[C]laude-Session:\s*https?://[c]laude\.ai/\S+\s*$")
+session_url_re = re.compile(r"(?i)[c]laude\.ai/(?:code/session_|chat/)[A-Za-z0-9_-]+")
+
+lines = original.splitlines()
+kept: list[str] = []
+stripped = 0
+for line in lines:
+    if trailer_re.match(line):
+        stripped += 1
+        continue
+    kept.append(line)
+
+if stripped:
+    cleaned = "\n".join(kept).rstrip() + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".commit-msg.", dir=str(msg_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cleaned)
+        os.replace(tmp_name, msg_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    print(f"[commit-msg] stripped {stripped} harness session-URL trailer(s) from commit message.", file=sys.stderr)
+
+os_user = ""
+if os.environ.get("GITHUB_ACTIONS") != "true":
+    try:
+        os_user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        os_user = os.environ.get("USER", "")
+
+home_re = (
+    re.compile(rf"(?i)/(?:[U]sers|[h]ome)/{re.escape(os_user)}(?:/|[\s\"'`:)]|$)")
+    if os_user
+    else None
+)
+
+violations: list[str] = []
+for idx, line in enumerate(kept, start=1):
+    if line.startswith("#"):
+        continue
+    if session_url_re.search(line):
+        violations.append(f"line {idx}: session-url")
+    if home_re and home_re.search(line):
+        violations.append(f"line {idx}: local home-path")
+
+if violations:
+    print("[commit-msg] blocked: commit message contains private session URL or local home path:", file=sys.stderr)
+    for item in violations:
+        print(f"  - {item}", file=sys.stderr)
+    print("Remove the private reference before committing (or bypass deliberately with MINNI_SKIP_HOOKS=1).", file=sys.stderr)
+    sys.exit(1)
+PY

@@ -125,7 +125,7 @@ fi
 forbidden_raw="${os_user},${MINNI_BOUNDARY_FORBIDDEN_NAMES:-}"
 forbidden_names=",$(printf '%s' "$forbidden_raw" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'),"
 
-content_classes=' home-path vault-deep-path plan-id token-assignment token-anthropic token-sk token-github token-slack token-google token-aws token-gitlab token-digitalocean token-huggingface token-replicate token-stripe private-key '
+content_classes=' home-path vault-deep-path plan-id session-url token-assignment token-anthropic token-sk token-github token-slack token-google token-aws token-gitlab token-digitalocean token-huggingface token-replicate token-stripe private-key '
 
 # validate_ere <ere> <where>: with the scan's own engine. An ERE that matches an
 # empty line could match an empty span anywhere, so it is rejected too.
@@ -279,7 +279,14 @@ allowlisted() {
   while [ "$i" -lt "$n_allow" ]; do
     if [ "${allow_path[i]}" = "$1" ] && [ "${allow_class[i]}" = "$2" ]; then
       if [ "$fetched" -eq 0 ]; then
-        text="$(git cat-file blob "${blob_rev}:$1" 2>/dev/null | sed -n "$3p")" || text=''
+        case "$1" in
+          '<commit:'*)
+            text="$(git log -1 --no-color --no-notes --format='%B' "$blob_rev" 2>/dev/null | sed -n "$3p")" || text=''
+            ;;
+          *)
+            text="$(git cat-file blob "${blob_rev}:$1" 2>/dev/null | sed -n "$3p")" || text=''
+            ;;
+        esac
         printf '%s\n' "$text" >"$work_dir/line"
         fetched=1
       fi
@@ -386,19 +393,21 @@ done <"$work_dir/index"
 # scan_classes: run every pattern class over the current source (the index in
 # full mode, the pushed range's added lines in range mode) and record hits.
 scan_classes() {
+local range_src="${1:-added}"
+local range_map="${2:-added.map}"
 while IFS="$tab" read -r c_class c_regex <&3; do
   [ -n "$c_class" ] || continue
   : >"$grep_out"
   if [ "$mode" = range ]; then
     r_status=0
     git -C "$work_dir" -c color.grep=never \
-      grep --no-index -n -o --column -z -E -e "$c_regex" -- added >"$work_dir/aout" || r_status=$?
+      grep --no-index -n -o --column -z -E -e "$c_regex" -- "$range_src" >"$work_dir/aout" || r_status=$?
     if [ "$r_status" -gt 1 ]; then
       echo "Content check error: git grep exited $r_status on the pushed range for class $c_class." >&2
       exit 2
     fi
     if [ "$r_status" -eq 0 ]; then
-      # Map each added line back to <commit>TAB<path>TAB<new line number>.
+      # Map each scanned line back to <commit>TAB<path>TAB<line number>.
       tr '\n' '\0' <"$work_dir/aout" >"$work_dir/aout.nul"
       while IFS= read -r -d '' r_file <&5 && IFS= read -r -d '' r_idx <&5 &&
         IFS= read -r -d '' r_col <&5 && IFS= read -r -d '' r_match <&5; do
@@ -408,7 +417,7 @@ while IFS="$tab" read -r c_class c_regex <&3; do
             exit 2
             ;;
         esac
-        r_map="$(sed -n "${r_idx}p" "$work_dir/added.map")"
+        r_map="$(sed -n "${r_idx}p" "$work_dir/$range_map")"
         r_rest="${r_map#*"$tab"}"
         printf '%s\0%s\0%s\0%s\n' "${r_map%%"$tab"*}$tab${r_rest%"$tab"*}" "${r_rest##*"$tab"}" \
           "$r_col" "$r_match" >>"$grep_out"
@@ -473,7 +482,14 @@ while IFS="$tab" read -r c_class c_regex <&3; do
     h_key="$blob_rev|$h_path|$h_line"
     if [ "$h_key" = "$prev_key" ]; then
       if [ "$key_fetched" -eq 0 ]; then
-        key_text="$(git cat-file blob "${blob_rev}:$h_path" 2>/dev/null | sed -n "${h_line}p")" || key_text=''
+        case "$h_path" in
+          '<commit:'*)
+            key_text="$(git log -1 --no-color --no-notes --format='%B' "$blob_rev" 2>/dev/null | sed -n "${h_line}p")" || key_text=''
+            ;;
+          *)
+            key_text="$(git cat-file blob "${blob_rev}:$h_path" 2>/dev/null | sed -n "${h_line}p")" || key_text=''
+            ;;
+        esac
         key_fetched=1
       fi
       exact_col "$c_regex" "$key_text" "$prev_end" "$h_match" "$h_path:$h_line ($c_class)"
@@ -519,7 +535,7 @@ while IFS="$tab" read -r c_class c_regex <&3; do
       continue
     fi
     case "$c_class" in
-      token-* | private-key)
+      session-url | token-* | private-key)
         printf '%s:%s: %s (%s chars)\n' "$h_path" "$h_line" "$c_class" \
           "${#h_match}" >>"$content_out"
         ;;
@@ -539,6 +555,7 @@ done 3<<'CONTENT_PATTERNS'
 home-path	/[Uu][Ss][Ee][Rr][Ss]/[^/[:space:]]+/|/[Hh][Oo][Mm][Ee]/[^/[:space:]]+/|/[Uu][Ss][Ee][Rr][Ss]/[^/[:space:]"'`:)]+([[:space:]"'`:)]|$)|/[Hh][Oo][Mm][Ee]/[^/[:space:]"'`:)]+([[:space:]"'`:)]|$)
 vault-deep-path	(~|[$]HOME|[$][{]HOME[}]|/[Uu][Ss][Ee][Rr][Ss]/[^/[:space:]]+|/[Hh][Oo][Mm][Ee]/[^/[:space:]]+)/\.minni/[^/[:space:]]+-vault/[^][:space:]`'")>,;:|]
 plan-id	plan-[0-9a-f]{16}
+session-url	https?://[c]laude\.ai/(code/session_|chat/)[A-Za-z0-9_-]+|[c]laude\.ai/(code/session_|chat/)[A-Za-z0-9_-]+|[C]laude-Session:[[:space:]]*[^[:space:]]+
 token-assignment	(_API_KEY|_TOKEN|_SECRET|_KEY|PASSWORD)[[:space:]]*=[[:space:]]*[^$"'<[:space:]{[][^[:space:]]{7,}|(_API_KEY|_SECRET|PASSWORD)[[:space:]]*=[[:space:]]*["'][^$"'<[:space:]{[][^"'[:space:]]{7,}
 token-anthropic	[s]k-ant-
 token-sk	sk-[A-Za-z0-9]{20,}|sk-(proj|svcacct|admin)-[A-Za-z0-9_-]{20,}
@@ -633,6 +650,29 @@ collect_added() {
   esac
 }
 
+# collect_commits <base> <tip>: collect commit message lines for every commit
+# in <base>..<tip> into $work_dir/cmsgs and <commit>TAB<commit:<short>>TAB<line>
+# into $work_dir/cmsgs.map so --pre-push catches leaked session URLs, home
+# paths, and credentials in commit messages without changing added-line counts.
+collect_commits() {
+  local r_status=0 c_rev c_line c_text
+  : >"$work_dir/cmsgs"
+  : >"$work_dir/cmsgs.map"
+  git rev-list --reverse "$1..$2" >"$work_dir/revs" || r_status=$?
+  if [ "$r_status" -ne 0 ]; then
+    range_fail "git rev-list $1..$2 exited $r_status."
+  fi
+  while IFS= read -r c_rev || [ -n "${c_rev:-}" ]; do
+    [ -n "${c_rev:-}" ] || continue
+    c_line=0
+    while IFS= read -r c_text || [ -n "${c_text:-}" ]; do
+      c_line=$((c_line + 1))
+      printf '%s\n' "$c_text" >>"$work_dir/cmsgs"
+      printf '%s%s<commit:%s>%s%d\n' "$c_rev" "$tab" "${c_rev:0:12}" "$tab" "$c_line" >>"$work_dir/cmsgs.map"
+    done < <(git log -1 --no-color --no-notes --format='%B' "$c_rev")
+  done <"$work_dir/revs"
+}
+
 violations=0
 summary=''
 added_total=0
@@ -690,11 +730,15 @@ else
     fi
     load_allowlist "$work_dir/allow.range" "${p_tip}:$allow_file" lazy
     collect_added "$p_base" "$p_tip"
+    collect_commits "$p_base" "$p_tip"
     p_added="$(wc -l <"$work_dir/added" | tr -d ' ')"
     added_total=$((added_total + p_added))
     range_count=$((range_count + 1))
     if [ "$p_added" -gt 0 ]; then
-      scan_classes
+      scan_classes added added.map
+    fi
+    if [ -s "$work_dir/cmsgs" ]; then
+      scan_classes cmsgs cmsgs.map
     fi
   done <"$work_dir/stdin"
 fi

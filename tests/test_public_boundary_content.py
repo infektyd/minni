@@ -46,6 +46,8 @@ SAMPLES: list[tuple[str, str]] = [
     ("vault-deep-path", _j("/ho", "me/", "someuser", "/.mi", "nni/", "codex-va", "ult/", "wiki/note.md")),
     ("vault-deep-path", _j("/Us", "ers/", "someuser", "/.mi", "nni/", "codex-va", "ult/", "inbox/x.json")),
     ("plan-id", _j("pl", "an-", "0123456789abcdef")),
+    ("session-url", _j("https://cl", "aude.ai/code/ses", "sion_01ABCDEFGHIJKLMNOPQRSTUV")),
+    ("session-url", _j("Cla", "ude-Session: https://cl", "aude.ai/code/ses", "sion_01ABCDEFGHIJKLMNOPQRSTUV")),
     ("token-assignment", _j("MY_API", "_KEY", " = ", "zq", "Q" * 10)),
     ("token-assignment", _j("MY_PASS", 'WORD = "', "zq", "Q" * 10, '"')),
     ("token-assignment", _j("APP_SEC", "RET='", "zq", "Q" * 10, "'")),
@@ -72,7 +74,7 @@ SAMPLES: list[tuple[str, str]] = [
 ]
 
 def _is_secret_class(cls: str) -> bool:
-    return cls.startswith("token-") or cls == "private-key"
+    return cls.startswith("token-") or cls in ("private-key", "session-url")
 
 
 def _hit(path: str, line: int, cls: str) -> str:
@@ -82,6 +84,7 @@ def _hit(path: str, line: int, cls: str) -> str:
 
 # (class, public prefix, match length as a function of the random body length)
 TOKEN_PREFIXES: list[tuple[str, str, Callable[[int], int]]] = [
+    ("session-url", _j("https://cl", "aude.ai/code/ses", "sion_"), lambda n: len(_j("https://cl", "aude.ai/code/ses", "sion_")) + n),
     ("token-assignment", _j("MY_API", "_KEY = "), lambda n: len("_API_KEY = ") + n),
     ("token-assignment", _j("MY_PASS", 'WORD = "'), lambda n: len("PASS" "WORD = '") + n),
     ("token-anthropic", _j("s", "k-ant-"), lambda n: 7),
@@ -1003,3 +1006,53 @@ def test_pre_push_scans_commits_on_a_merged_side_branch(tmp_path: Path) -> None:
     result = _push(repo, f"refs/heads/main {merge} refs/heads/main {base}")
     assert result.returncode == 1, result.stderr
     assert "docs/side.md:1: home-path: " in result.stderr
+
+
+def test_pre_push_flags_session_url_and_home_path_in_commit_messages(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path, {"docs/a.md": "clean\n"})
+    base = _commit(repo, "base")
+    body = _random_body()
+    session_url = _j("https://cl", "aude.ai/code/ses", "sion_", body)
+    trailer = _j("Cla", "ude-Session: ", session_url)
+    bad_msg = f"fix: clean tree\n\n{trailer}\n" + _j("see /Us", "ers/", "zqfixture", "/notes\n")
+    tip = _commit(repo, bad_msg, {"docs/a.md": "clean\nstill clean\n"})
+
+    result = _push(repo, f"refs/heads/main {tip} refs/heads/main {base}")
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "Content check failed (pre-push)." in result.stderr
+    assert f"<commit:{tip[:12]}>:3: session-url ({len(trailer)} chars)" in result.stderr.splitlines()
+    assert f"<commit:{tip[:12]}>:4: home-path: /Use... " in result.stderr
+    _assert_secret_body_absent(output, body)
+
+
+def test_commit_msg_hook_strips_session_trailer_and_blocks_prose_session_url(tmp_path: Path) -> None:
+    hook = REPO_ROOT / ".githooks" / "commit-msg"
+    assert os.access(hook, os.X_OK), ".githooks/commit-msg must be executable"
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    run_env = os.environ.copy()
+    run_env["HOME"] = str(fake_home)
+    run_env.pop("MINNI_SKIP_HOOKS", None)
+
+    body = _random_body()
+    session_url = _j("https://cl", "aude.ai/code/ses", "sion_", body)
+    trailer = _j("Cla", "ude-Session: ", session_url)
+    msg_file = tmp_path / "COMMIT_EDITMSG"
+    msg_file.write_text(
+        f"fix: clean commit\n\nCo-Authored-By: Test <noreply@example.com>\n{trailer}\n",
+        encoding="utf-8",
+    )
+    res = subprocess.run([BASH, str(hook), str(msg_file)], env=run_env, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    updated = msg_file.read_text(encoding="utf-8")
+    assert "Co-Authored-By: Test <noreply@example.com>" in updated
+    assert body not in updated
+    assert "stripped 1 harness session-URL trailer" in res.stderr
+
+    prose_file = tmp_path / "COMMIT_EDITMSG_PROSE"
+    prose_file.write_text(f"fix: see {session_url} for details\n", encoding="utf-8")
+    blocked = subprocess.run([BASH, str(hook), str(prose_file)], env=run_env, capture_output=True, text=True)
+    assert blocked.returncode == 1, blocked.stdout + blocked.stderr
+    assert "session-url" in blocked.stderr
+    assert body not in blocked.stdout + blocked.stderr

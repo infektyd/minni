@@ -141,7 +141,12 @@ jobs:
           bash scripts/check-migrations.sh
 
       - name: Public content scan
-        run: bash scripts/check-public-content.sh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bash scripts/check-public-content.sh
+          printf 'refs/heads/pr %s refs/heads/main %s\n' "$HEAD_SHA" "$BASE_SHA" | bash scripts/check-public-content.sh --pre-push origin
 
       - name: Require the content gate verdict
         # Deliberately NOT a duplicate of the content job: it re-publishes that
