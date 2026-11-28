@@ -4,6 +4,7 @@ import { createPlan, findPlanNote } from "./plan.js";
 import type { CreatePlanInput, PlanArtifact, PlanSlice } from "./plan.js";
 import { prepareTask } from "./task.js";
 import type { PreparedTaskPacket, PrepareTaskInput, TaskProfile } from "./task.js";
+import { redactText } from "./redaction.js";
 import { harvestEvidence } from "./team-harvest.js";
 import type { HarvestDeps, HarvestedLearning } from "./team-harvest.js";
 import { findRepeatedAgents } from "./team-repetition.js";
@@ -736,10 +737,10 @@ function isBlockedSource(source: RuntimeSource): boolean {
 function redactSource(source: RuntimeSource): RuntimeSource {
   return {
     ...source,
-    snippet: source.snippet
-      .replace(/\/Users\/[^\s"',)]+/g, "[local-path]")
-      .replace(/\/Volumes\/[^\s"',)]+/g, "[local-path]")
-      .replace(/[^\s"',)]+\.fmadapter/g, "[adapter-file]"),
+    snippet: redactText(source.snippet, {
+      pathPlaceholder: "[local-path]",
+      adapterPlaceholder: "[adapter-file]",
+    }).text,
   };
 }
 

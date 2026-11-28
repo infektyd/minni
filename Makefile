@@ -119,6 +119,7 @@ lint: lint-engine lint-plugin
 
 lint-engine:
 	$(RUFF) check src/minni tests
+	$(VENV_PY) scripts/lint_redaction.py
 
 lint-plugin:
 	cd $(PLUGIN_DIR) && npm run lint

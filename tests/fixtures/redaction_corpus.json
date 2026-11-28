@@ -1,0 +1,180 @@
+{
+  "description": "Shared cross-language redaction corpus for src/minni/redaction.py and plugins/minni/src/redaction.ts. Uses neutral /Users/someuser paths and {{PLACEHOLDER}} tokens expanded at runtime so scripts/check-public-content.sh passes with zero allowlist entries.",
+  "cases": [
+    {
+      "id": "unquoted-api-key",
+      "input": "connect using api_key={{SK_KEY}} now",
+      "expect_changed": true,
+      "must_contain": ["api_key=[REDACTED]"],
+      "must_not_contain": ["{{SK_KEY}}"]
+    },
+    {
+      "id": "unquoted-password",
+      "input": "db password=supersecretval99 in config",
+      "expect_changed": true,
+      "must_contain": ["password=[REDACTED]"],
+      "must_not_contain": ["supersecretval99"]
+    },
+    {
+      "id": "unquoted-secret-and-credential",
+      "input": "secret: my-prod-secret and credential=cred-val-99",
+      "expect_changed": true,
+      "must_contain": ["secret=[REDACTED]", "credential=[REDACTED]"],
+      "must_not_contain": ["my-prod-secret", "cred-val-99"]
+    },
+    {
+      "id": "json-quoted-api-key",
+      "input": "{\"api_key\": \"{{SK_KEY}}\", \"ok\": true}",
+      "expect_changed": true,
+      "must_contain": ["api_key=[REDACTED]"],
+      "must_not_contain": ["{{SK_KEY}}"]
+    },
+    {
+      "id": "json-quoted-token",
+      "input": "{\"token\": \"tok-json-secret-9988\"}",
+      "expect_changed": true,
+      "must_contain": ["token=[REDACTED]"],
+      "must_not_contain": ["tok-json-secret-9988"]
+    },
+    {
+      "id": "authorization-bearer-header",
+      "input": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["eyJhbGciOiJIUzI1NiJ9"]
+    },
+    {
+      "id": "standalone-bearer-token",
+      "input": "sent Bearer tok_9876543210abcdef to proxy",
+      "expect_changed": true,
+      "must_contain": ["Bearer [REDACTED]"],
+      "must_not_contain": ["tok_9876543210abcdef"]
+    },
+    {
+      "id": "prose-bearer-preserved",
+      "input": "do not be the bearer of bad news today",
+      "expect_changed": false,
+      "must_contain": ["bearer of bad news"],
+      "must_not_contain": ["[REDACTED]"]
+    },
+    {
+      "id": "bare-sk-token",
+      "input": "leaked {{SK_KEY}} in log",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{SK_KEY}}"]
+    },
+    {
+      "id": "short-sk-english-preserved",
+      "input": "use sk-learn for clustering",
+      "expect_changed": false,
+      "must_contain": ["sk-learn"],
+      "must_not_contain": ["[REDACTED]"]
+    },
+    {
+      "id": "bare-ghp-token",
+      "input": "git {{GHP_TOKEN}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{GHP_TOKEN}}"]
+    },
+    {
+      "id": "bare-github-pat",
+      "input": "pat {{GH_PAT}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{GH_PAT}}"]
+    },
+    {
+      "id": "bare-aws-akia",
+      "input": "aws {{AWS_KEY}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{AWS_KEY}}"]
+    },
+    {
+      "id": "bare-aws-asia",
+      "input": "sts {{AWS_ASIA}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{AWS_ASIA}}"]
+    },
+    {
+      "id": "bare-slack-token",
+      "input": "slack {{SLACK_TOKEN}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{SLACK_TOKEN}}"]
+    },
+    {
+      "id": "bare-google-aiza",
+      "input": "gcp {{GOOGLE_KEY}} done",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["{{GOOGLE_KEY}}"]
+    },
+    {
+      "id": "pem-private-key-block",
+      "input": "key:\n{{PEM_BEGIN}}\nMIIEfakekeymaterial001122\n{{PEM_END}}\nend",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED]"],
+      "must_not_contain": ["MIIEfakekeymaterial001122"]
+    },
+    {
+      "id": "ts-type-annotations-preserved",
+      "input": "interface Opts { token: string | number | boolean; password: string; api_key: unknown; secret: null }",
+      "expect_changed": false,
+      "must_contain": ["token: string | number | boolean", "password: string", "api_key: unknown"],
+      "must_not_contain": ["[REDACTED]"]
+    },
+    {
+      "id": "macos-users-path",
+      "input": "opened /Users/someuser/Projects/demo/file.ts",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["/Users/someuser"]
+    },
+    {
+      "id": "linux-home-path",
+      "input": "opened /home/someuser/.config/app.json",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["/home/someuser"]
+    },
+    {
+      "id": "volumes-and-private-and-var-folders",
+      "input": "copied /Volumes/External/a.txt and /private/tmp/b.sock and /var/folders/xx/yy/T/c.log",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["/Volumes/External", "/private/tmp/b.sock", "/var/folders/xx"]
+    },
+    {
+      "id": "windows-users-path",
+      "input": "saved C:\\Users\\someuser\\Documents\\notes.txt",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["C:\\Users\\someuser"]
+    },
+    {
+      "id": "fmadapter-filename",
+      "input": "loaded custom_v2.fmadapter successfully",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["custom_v2.fmadapter"]
+    },
+    {
+      "id": "tmp-path-preserved-by-default",
+      "input": "path=/tmp/minni.db stays visible",
+      "expect_changed": false,
+      "must_contain": ["/tmp/minni.db"],
+      "must_not_contain": ["[REDACTED_PATH]"]
+    },
+    {
+      "id": "quoted-equals-honesty-preserved",
+      "input": "password=\"hunter2quoted\"",
+      "expect_changed": false,
+      "must_contain": ["hunter2quoted"],
+      "must_not_contain": ["[REDACTED]"]
+    }
+  ]
+}

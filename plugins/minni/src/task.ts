@@ -14,6 +14,7 @@ import { EVIDENCE_AUTHORITY_SENTENCE } from "./agent_envelope.js";
 import { afmHealth, recallMemory, formatDegradation } from "./daemon_transport.js";
 import type { JsonResult, RecallResponse } from "./daemon_transport.js";
 import { isInstructionLike } from "./safety.js";
+import { redactText } from "./redaction.js";
 import { durabilityOf } from "./durability.js";
 import { recordAudit, searchVaultNotes } from "./vault.js";
 import type { PrivacyLevel, VaultSearchOptions, VaultSearchResult } from "./vault.js";
@@ -907,10 +908,8 @@ function normalizeAfmResponse(data: unknown): Partial<PreparedTaskPacket> {
 // Redaction is shared with the deterministic composer so the substance gate can
 // judge the SAME text that will eventually be stored. See `outcomeDraft`.
 function redactDraftItem(item: string): string {
-  return item
-    .replace(/\/Users\/[^\s"',)]+/g, "[local-path]")
-    .replace(/\/Volumes\/[^\s"',)]+/g, "[local-path]")
-    .replace(/\s+/g, " ")
+  return redactText(item, { pathPlaceholder: "[local-path]" })
+    .text.replace(/\s+/g, " ")
     .trim();
 }
 

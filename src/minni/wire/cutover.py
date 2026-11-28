@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from minni.redaction import redact_secrets
 from minni.wire.containers import (
     CurrentFlipState,
     SubtreeSwapRecord,
@@ -1153,29 +1154,6 @@ _SENSITIVE_KEY_RE = re.compile(
 _SENSITIVE_ARG_FLAG_RE = re.compile(
     r"(?i)^(--?(?:token|api[-_]?key|secret|password|passwd|credential|auth|bearer|header)|-e|--env)$"
 )
-_TOKEN_PREFIX_RE = re.compile(
-    r"(?:"
-    r"\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}"
-    r"|\b(?:gh[pousr])_[A-Za-z0-9]{12,}"
-    r"|\bgithub[_]pat[_][A-Za-z0-9_]{12,}"
-    r"|\bxox[baprs]-[A-Za-z0-9-]{10,}"
-    r"|\bgl[p]at-[A-Za-z0-9_-]{10,}"
-    r"|\bAIza[A-Za-z0-9_-]{20,}"
-    r"|\b(?:npm|pypi)[_-][A-Za-z0-9_-]{12,}"
-    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"
-    r")"
-)
-_BEARER_BASIC_RE = re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
-_INLINE_SENSITIVE_KV_RE = re.compile(
-    r"(?i)(--?(?:token|api[-_]?key|secret|password|passwd|credential|auth|bearer)[=:])(\S+)"
-)
-_URL_QUERY_SENSITIVE_RE = re.compile(
-    r"(?i)([?&](?:token|api[-_]?key|secret|password|passwd|credential|auth|key|access_token)=)([^&#\s]+)"
-)
-_ENV_ASSIGN_SENSITIVE_RE = re.compile(
-    r"(?i)\b([A-Za-z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Za-z0-9_]*=)(\S+)"
-)
 
 
 def _default_repo_root() -> Path | None:
@@ -1357,12 +1335,7 @@ def _install_staged_payload_to_home(
 
 def _redact_string(val: str) -> str:
     """Redact token-shaped substrings, credentials, and sensitive inline assignments within a string."""
-    out = _BEARER_BASIC_RE.sub(r"\1 <REDACTED>", val)
-    out = _URL_USERINFO_RE.sub(r"\1<REDACTED>@", out)
-    out = _INLINE_SENSITIVE_KV_RE.sub(r"\1<REDACTED>", out)
-    out = _URL_QUERY_SENSITIVE_RE.sub(r"\1<REDACTED>", out)
-    out = _ENV_ASSIGN_SENSITIVE_RE.sub(r"\1<REDACTED>", out)
-    out = _TOKEN_PREFIX_RE.sub("<REDACTED>", out)
+    out, _ = redact_secrets(val, secret_placeholder="<REDACTED>", include_cli_forms=True)
     return out
 
 

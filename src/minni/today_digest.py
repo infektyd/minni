@@ -22,11 +22,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from minni.redaction import redact_home_prefix
+
 logger = logging.getLogger("minni.today_digest")
 
 _CONTROL_CHARS_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _EVIDENCE_TAG_RE = re.compile(r"</?(?:EVIDENCE|minni:context)[^>]*>", re.IGNORECASE)
-_HOME_PATH_RE = re.compile(r"/(?:Users|home)/[^/\s\"'`:)]+")
 _GIT_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _HEX_VAULT_RE = re.compile(
     r"^(?:[0-9a-fA-F]{32,64}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})-vault$"
@@ -114,7 +115,7 @@ def _term_safe(text: str) -> str:
 
 
 def _redact_home_paths(text: str) -> str:
-    return _HOME_PATH_RE.sub("~", text)
+    return redact_home_prefix(text, replacement="~")
 
 
 def _strip_frontmatter_and_wrappers(raw: str) -> str:

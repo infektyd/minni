@@ -1,5 +1,6 @@
 import { AFM_PREPARE_TASK_MODEL, AFM_PREPARE_TASK_URL } from "./config.js";
 import { defaultProviderChain, type ChatRequest } from "./providers.js";
+import { redactText } from "./redaction.js";
 import type { TeamAgentResultInput } from "./team.js";
 import { recordAudit, writeInbox } from "./vault.js";
 
@@ -42,12 +43,11 @@ const HARVEST_SYSTEM_PROMPT = [
   "No preamble, no chain-of-thought, no markdown, no quotes, no JSON.",
 ].join("\n");
 
-// Redacts machine-local paths only; AFM is trusted not to emit secrets — extend if that assumption changes.
 function redact(value: string): string {
-  return value
-    .replace(/\/Users\/[^\s"',)]+/g, "[local-path]")
-    .replace(/\/Volumes\/[^\s"',)]+/g, "[local-path]")
-    .replace(/[\w._-]+\.fmadapter/g, "[adapter-file]");
+  return redactText(value, {
+    pathPlaceholder: "[local-path]",
+    adapterPlaceholder: "[adapter-file]",
+  }).text;
 }
 
 function buildUserPrompt(input: HarvestEvidenceInput, report: TeamAgentResultInput): string {

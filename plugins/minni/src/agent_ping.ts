@@ -3,6 +3,7 @@ import { mkdir, readFile, readdir, rename, writeFile, unlink } from "node:fs/pro
 import os from "node:os";
 import path from "node:path";
 import { DEFAULT_AGENT_ID, DEFAULT_VAULT_PATH, expandTilde } from "./config.js";
+import { redactText } from "./redaction.js";
 import { ensureVault, recordAudit } from "./vault.js";
 
 export type AgentPingStatus = "pending" | "approved" | "denied" | "expired";
@@ -188,23 +189,8 @@ function sanitizeTopics(values: string[] | undefined): string[] {
 }
 
 function redactSensitiveText(value: string): { text: string; redacted: boolean } {
-  let redacted = false;
-  let text = value.replace(/\/Users\/[^\s"',)]+|\/Volumes\/[^\s"',)]+|\/private\/[^\s"',)]+/g, () => {
-    redacted = true;
-    return "[local-path]";
-  });
-  text = text.replace(
-    /\b(api[_-]?key|password|secret|credential|private[_ -]?key|bearer|access[_-]?token|refresh[_-]?token|token)\b\s*[:=]\s*[^\s,;<>"']+/gi,
-    (match, key) => {
-      redacted = true;
-      return `${key}=[REDACTED]`;
-    },
-  );
-  text = text.replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, () => {
-    redacted = true;
-    return "[REDACTED_PRIVATE_KEY]";
-  });
-  return { text, redacted };
+  const res = redactText(value, { pathPlaceholder: "[local-path]" });
+  return { text: res.text, redacted: res.changed };
 }
 
 function withExpiry(contract: AgentPingContract, now = new Date()): AgentPingContract {
