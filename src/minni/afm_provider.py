@@ -18,6 +18,12 @@ import time
 import urllib.request
 from typing import Any, Callable, Dict, Literal, Optional
 
+from minni.file_lock import (
+    FileLockBusyError,
+    file_lock,
+    try_reclaim_stale_file_lock,
+)
+
 AFMMode = Literal["off", "bridge", "native", "auto"]
 
 _VALID_MODES = {"off", "bridge", "native", "auto"}
@@ -183,91 +189,33 @@ PROBE_CACHE_LOCK_STALE_SECONDS = 10.0
 
 
 def _reclaim_stale_probe_cache_lock(now: Optional[float] = None) -> bool:
-    """Unlink an orphan lockfile. Returns True when one was removed."""
-    lock_path = _probe_cache_lock_path()
-    try:
-        age = (time.time() if now is None else now) - os.path.getmtime(lock_path)
-    except OSError:
-        return False
-    if age < PROBE_CACHE_LOCK_STALE_SECONDS:
-        return False
-    try:
-        os.unlink(lock_path)
-        return True
-    except OSError:
-        return False
+    """Reclaim a stale probe cache lockfile. Returns True when one was removed."""
+    return try_reclaim_stale_file_lock(
+        _probe_cache_lock_path(),
+        stale_s=PROBE_CACHE_LOCK_STALE_SECONDS,
+        now=now,
+    )
 
 
 def _with_probe_cache_file_lock(fn: Callable[[], None]) -> None:
-    """Cross-process exclusive lock via O_EXCL lockfile (shared with afm.ts).
+    """Cross-process exclusive lock via owner-record lockfile (shared with afm.ts).
 
     threading.RLock alone is invisible to Node SessionStart hooks. Without a
     shared lock path, daemon + plugin both RMW the cache and last-writer wins
-    drops a probe (AFM-4 / PR #260 round 10).
+    drops a probe (AFM-4 / PR #260 round 10). If the lock is busy or cannot be
+    acquired, skip this best-effort cache persistence write instead of running
+    unlocked.
     """
-    lock_path = _probe_cache_lock_path()
-    _reclaim_stale_probe_cache_lock()
-    max_attempts = 40
-    for attempt in range(max_attempts):
-        fd: Optional[int] = None
-        try:
-            os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                fn()
-            finally:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                fd = None
-                try:
-                    os.unlink(lock_path)
-                except OSError:
-                    pass
-            return
-        except FileExistsError:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            if attempt > 0 and attempt % 5 == 0:
-                _reclaim_stale_probe_cache_lock()
-            time.sleep(0.005)
-        except OSError:
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            # Unexpected lock error — still try the mutation unlocked.
-            try:
-                fn()
-            except Exception:
-                pass
-            return
-    _reclaim_stale_probe_cache_lock()
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
+        with file_lock(
+            _probe_cache_lock_path(),
+            timeout_s=0.25,
+            stale_s=PROBE_CACHE_LOCK_STALE_SECONDS,
+            poll_s=0.005,
+        ):
             fn()
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                os.unlink(lock_path)
-            except OSError:
-                pass
+    except (FileLockBusyError, OSError):
         return
-    except OSError:
-        pass
-    try:
-        fn()
-    except Exception:
-        pass
 
 
 def _read_persistent_probe_entries() -> Dict[str, Dict[str, Any]]:

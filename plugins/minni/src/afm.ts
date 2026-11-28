@@ -21,6 +21,11 @@ import { URL } from "node:url";
 import type { JsonResult } from "./daemon_transport.js";
 // G13: single source for allowlist (fixes duplication noted in review)
 import { AFM_PREPARE_TASK_MODEL, AFM_PREPARE_TASK_URL, minniHome, modelAllowedTargets } from "./config.js";
+import {
+  FileLockBusyError,
+  tryReclaimStaleFileLockSync,
+  withFileLockSync,
+} from "./file-lock.js";
 
 export type AfmProviderMode = "auto" | "bridge" | "native" | "off";
 export type AfmProvider = "bridge" | "native" | "off";
@@ -603,125 +608,47 @@ function writePersistentProbeEntries(entries: Record<string, PersistedProbeEntry
 export const PROBE_CACHE_LOCK_STALE_MS = 10_000;
 
 /**
- * Reclaim a lockfile whose mtime is older than PROBE_CACHE_LOCK_STALE_MS.
- * Round 10: a SIGKILL'd SessionStart left the lock forever; every later write
- * spun then fell through unlocked — permanent lost-update after one kill.
+ * Reclaim a stale probe cache lockfile (dead PID, PID reuse, or ownerless past
+ * PROBE_CACHE_LOCK_STALE_MS) via atomic rename-to-tombstone.
  * Returns true when an orphan was removed.
  */
 export function reclaimStaleProbeCacheLock(nowMs: number = Date.now()): boolean {
-  const lockPath = probeCacheLockPath();
-  try {
-    const st = statSync(lockPath);
-    if (nowMs - st.mtimeMs >= PROBE_CACHE_LOCK_STALE_MS) {
-      unlinkSync(lockPath);
-      return true;
-    }
-  } catch {
-    /* missing or unreadable — nothing to reclaim */
-  }
-  return false;
+  return tryReclaimStaleFileLockSync(probeCacheLockPath(), {
+    staleMs: PROBE_CACHE_LOCK_STALE_MS,
+    now: () => new Date(nowMs),
+  });
 }
 
 /**
- * Cross-process exclusive lock via O_EXCL lockfile (same path as Python
- * `afm_provider._probe_cache_lock_path`). Best-effort: if the lock cannot be
- * acquired after a short spin + stale reclaim, still run the mutation (never
- * fail the health path for a lock).
+ * Cross-process exclusive lock via owner-record lockfile (same path & schema
+ * as Python `afm_provider._probe_cache_lock_path`). Fails closed with
+ * `FileLockBusyError` on contention — never runs `fn` unlocked.
  */
 function withProbeCacheLock(fn: () => void): void {
-  const lockPath = probeCacheLockPath();
-  const maxAttempts = 40;
-  // Always try reclaim once up front so a wedged lock does not tax every write.
-  reclaimStaleProbeCacheLock();
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    let fd: number | undefined;
-    try {
-      mkdirSync(path.dirname(lockPath), { recursive: true });
-      fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-      try {
-        fn();
-      } finally {
-        try {
-          closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          /* ignore */
-        }
-      }
-      return;
-    } catch (err) {
-      if (fd != null) {
-        try {
-          closeSync(fd);
-        } catch {
-          /* ignore */
-        }
-      }
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "EEXIST") {
-        // Unexpected lock error — still try the mutation unlocked.
-        try {
-          fn();
-        } catch {
-          /* never break health */
-        }
-        return;
-      }
-      // Mid-spin reclaim: a peer may have been killed after we started waiting.
-      if (attempt > 0 && attempt % 5 === 0) {
-        reclaimStaleProbeCacheLock();
-      }
-      // Brief busy-wait; hooks are short-lived and the critical section is tiny.
-      const start = Date.now();
-      while (Date.now() - start < 5) {
-        /* spin */
-      }
-    }
-  }
-  // Last chance: reclaim then one more exclusive attempt before unlocked write.
-  reclaimStaleProbeCacheLock();
-  try {
-    mkdirSync(path.dirname(lockPath), { recursive: true });
-    const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
-    try {
-      fn();
-    } finally {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        /* ignore */
-      }
-    }
-    return;
-  } catch {
-    /* fall through to unlocked best-effort */
-  }
-  try {
-    fn();
-  } catch {
-    /* never break health */
-  }
+  withFileLockSync(probeCacheLockPath(), fn, {
+    timeoutMs: 250,
+    staleMs: PROBE_CACHE_LOCK_STALE_MS,
+    pollMs: 5,
+  });
 }
 
 function persistProbeMutation(mutate: (entries: Record<string, PersistedProbeEntry>) => void): void {
-  // AFM-4: serialize RMW under an exclusive lock and bound entries. Without
-  // both, concurrent SessionStart hooks (and hook + daemon) reintroduce the
-  // unbounded / lost-update residue the Python half already fixed.
-  withProbeCacheLock(() => {
-    const entries = readPersistentProbeEntries();
-    mutate(entries);
-    evictProbeEntries(entries);
-    writePersistentProbeEntries(entries);
-  });
+  // AFM-4: serialize RMW under an exclusive lock and bound entries. If the
+  // lock is busy or cannot be acquired, skip this best-effort cache write
+  // instead of running unlocked (never crash health AND never clobber).
+  try {
+    withProbeCacheLock(() => {
+      const entries = readPersistentProbeEntries();
+      mutate(entries);
+      evictProbeEntries(entries);
+      writePersistentProbeEntries(entries);
+    });
+  } catch (err) {
+    if (err instanceof FileLockBusyError) {
+      return;
+    }
+    /* best-effort cache persistence: skip write on lock error */
+  }
 }
 
 function toPersistedEntry(entry: GenerationProbeEntry): PersistedProbeEntry {

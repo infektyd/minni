@@ -29,6 +29,8 @@ import time
 from typing import Any, Generator, Iterable, Mapping, Sequence, TypedDict
 import uuid
 
+from minni.file_lock import FileLockBusyError, dir_lock
+
 GROK_WORKER_START = None
 HOOKS_POLL_MINNI_THREAD_EVENTS = False
 RELAY_IS_GRAPH_STATE = False
@@ -615,40 +617,6 @@ def plan_journal_path(vault_path: str | Path, plan_id: str) -> Path:
     return Path(vault_path) / "wiki" / "artifacts" / f"{plan_id}.log.md"
 
 
-def _break_stale_lock_dir(lock_dir: Path) -> None:
-    stale_dir = lock_dir.with_name(f"cursors.lock.stale.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    try:
-        os.rename(lock_dir, stale_dir)
-    except OSError:
-        return
-    shutil.rmtree(stale_dir, ignore_errors=True)
-
-
-def _should_break_existing_lock(lock_dir: Path, owner_path: Path) -> bool:
-    now_s = time.time()
-    try:
-        raw = json.loads(owner_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        raw = None
-
-    if isinstance(raw, dict):
-        owner_pid = raw.get("pid")
-        if not isinstance(owner_pid, bool) and isinstance(owner_pid, int):
-            if _is_process_live(owner_pid):
-                return False
-            return True
-        acquired_raw = raw.get("acquiredAt") or raw.get("acquired_at")
-        acquired_ms = _parse_iso_ms(acquired_raw)
-        if acquired_ms is not None:
-            return (now_s - (acquired_ms / 1000.0)) > RELAY_LOCK_STALE_SECONDS
-
-    try:
-        stat_res = lock_dir.stat()
-    except OSError:
-        return False
-    return (now_s - stat_res.st_mtime) > RELAY_LOCK_STALE_SECONDS
-
-
 @contextmanager
 def _relay_store_lock(
     vault_path: str | Path,
@@ -656,57 +624,29 @@ def _relay_store_lock(
 ) -> Generator[Path, None, None]:
     """Acquire fail-closed ``<vault>/.runtime/thread-relay/cursors.lock``.
 
-    Uses atomic ``os.mkdir(lock_dir)``, stamps ``owner.json`` with ``pid`` and
-    UTC ISO ``acquiredAt``, breaks stale locks when the owner PID is dead or
-    unreadable past ``10.0`` seconds, sleeps ``10-25ms`` jitter on contention,
-    and raises ``TimeoutError`` if not acquired within ``timeout_s``.
+    Delegates to ``minni.file_lock.dir_lock`` (atomic ``mkdir`` + owner JSON
+    with ``pid``, ``nonce``, ``acquiredAt``, ``processStartMarker``), translating
+    ``FileLockBusyError`` to ``TimeoutError``.
     """
     relay_dir = relay_dir_path(vault_path)
     _assert_no_symlink_under_vault(vault_path, relay_dir)
     relay_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_dir = relay_dir / "cursors.lock"
     _assert_no_symlink_under_vault(vault_path, lock_dir)
-    owner_path = lock_dir / "owner.json"
-    deadline = time.monotonic() + max(0.0, float(timeout_s))
-    acquired = False
-
-    while True:
-        try:
-            os.mkdir(lock_dir, 0o700)
-            acquired = True
-            owner_payload = (
-                json.dumps({"pid": os.getpid(), "acquiredAt": _utc_now_iso()}) + "\n"
-            ).encode("utf-8")
-            open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(owner_path, open_flags, 0o600)
-            try:
-                os.write(fd, owner_payload)
-            finally:
-                os.close(fd)
-            break
-        except FileExistsError:
-            if _should_break_existing_lock(lock_dir, owner_path):
-                _break_stale_lock_dir(lock_dir)
-                continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.3f}s waiting for thread relay lock {lock_dir}"
-                ) from None
-            time.sleep(min(random.uniform(0.010, 0.025), max(0.001, remaining)))
-
     try:
-        yield lock_dir
-    finally:
-        if acquired:
-            release_dir = lock_dir.with_name(
-                f"cursors.lock.rel.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-            )
-            try:
-                os.rename(lock_dir, release_dir)
-                shutil.rmtree(release_dir, ignore_errors=True)
-            except OSError:
-                shutil.rmtree(lock_dir, ignore_errors=True)
+        with dir_lock(
+            lock_dir,
+            timeout_s=timeout_s,
+            stale_s=RELAY_LOCK_STALE_SECONDS,
+            poll_s=0.015,
+            ensure_dir=False,
+            check_target=lambda p: _assert_no_symlink_under_vault(vault_path, p),
+        ) as acquired_dir:
+            yield acquired_dir
+    except FileLockBusyError:
+        raise TimeoutError(
+            f"Timed out after {timeout_s:.3f}s waiting for thread relay lock {lock_dir}"
+        ) from None
 
 
 def parse_journal_events_from_log(raw: str) -> list[RelayJournalEvent]:

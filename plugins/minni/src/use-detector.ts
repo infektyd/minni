@@ -58,6 +58,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { acquireFileLockSync } from "./file-lock.js";
 import { featuresInEffect, flagOn } from "./flags.js";
 import { classifyPromptEnvelope } from "./harness-envelope.js";
 import {
@@ -450,80 +451,20 @@ interface HeldLock {
   release(): void;
 }
 
-function breakStaleLock(file: string, stale: fs.Stats): void {
-  const aside = `${file}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
-  try {
-    fs.renameSync(file, aside);
-  } catch {
-    return;
-  }
-  try {
-    const moved = fs.lstatSync(aside);
-    if (moved.ino !== stale.ino || moved.dev !== stale.dev) {
-      // A peer replaced the stale lock between our stat and our rename: put
-      // its fresh lock back (link fails rather than clobbering a third).
-      try {
-        fs.linkSync(aside, file);
-      } catch {
-        // The peer will find its lock gone and its run is still single-writer
-        // through the next O_EXCL; nothing safer to do here.
-      }
-    }
-  } finally {
-    try {
-      fs.unlinkSync(aside);
-    } catch {
-      // Already gone.
-    }
-  }
-}
-
-/** O_EXCL lock in `dir`; null when held by someone else past the wait budget. */
+/** Owner-record file lock in `dir`; null when held by someone else past the wait budget. */
 function acquireLock(vaultPath: string, dir: string): HeldLock | null {
   const file = path.join(dir, LOCK_FILE);
-  assertWriteTargetUnder(file, vaultPath);
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    try {
-      const fd = fs.openSync(
-        file,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0),
-        0o600,
-      );
-      let mine: fs.Stats;
-      try {
-        fs.writeSync(fd, `${process.pid} ${new Date().toISOString()}\n`);
-        mine = fs.fstatSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-      return {
-        release() {
-          try {
-            const current = fs.lstatSync(file);
-            if (current.ino === mine.ino && current.dev === mine.dev) fs.unlinkSync(file);
-          } catch {
-            // Already broken by a peer as stale; nothing of ours to remove.
-          }
-        },
-      };
-    } catch (error) {
-      if (errorCode(error) !== "EEXIST") return null;
-    }
-    try {
-      const held = fs.lstatSync(file);
-      if (Date.now() - held.mtimeMs > LOCK_STALE_MS) {
-        breakStaleLock(file, held);
-        continue;
-      }
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") continue;
-      return null;
-    }
-    if (Date.now() >= deadline) return null;
-    sleepSync(10);
+  try {
+    return acquireFileLockSync(file, {
+      timeoutMs: LOCK_WAIT_MS,
+      staleMs: LOCK_STALE_MS,
+      pollMs: 10,
+      ensureDir: false,
+      checkTarget: (target) => assertWriteTargetUnder(target, vaultPath),
+    });
+  } catch {
+    return null;
   }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
