@@ -36,7 +36,9 @@ REPO_SRC = (REPO_ROOT / "src").resolve()
 MAKEFILE = REPO_ROOT / "Makefile"
 
 # Targets whose recipes must prepend this tree's src (#258).
-_PYTHONPATH_PINNED_TARGETS = ("test-engine", "coverage-engine", "check")
+# `check` now runs pytest via `promote-proven.sh --run-gate fast` -> `make gate-fast`,
+# so the same-line PYTHONPATH=src contract is pinned on the target that runs it.
+_PYTHONPATH_PINNED_TARGETS = ("test-engine", "coverage-engine", "gate-fast")
 
 # Same recipe line: tab + PYTHONPATH=src[optional :$$PYTHONPATH] + $(VENV_PY)
 # -m pytest (Make applies env only to that command). Rejects decoys like
