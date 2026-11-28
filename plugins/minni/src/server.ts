@@ -108,6 +108,7 @@ const pinFd = openSync(selfRealpath, "r");
 function resolveServerGitSha(verRoot: string): string {
   for (const rel of ["payload-manifest.json", "dist/build-manifest.json"]) {
     try {
+      // eslint-disable-next-line no-restricted-syntax -- trusted package/build manifest
       const parsed = JSON.parse(readFileSync(path.join(verRoot, rel), "utf8")) as Record<string, unknown>;
       if (typeof parsed.git_sha === "string" && parsed.git_sha) {
         return parsed.git_sha;
@@ -281,6 +282,7 @@ function threadWorkerErrorResult(
 const server = new McpServer(
   {
     name: "minni",
+    // eslint-disable-next-line no-restricted-syntax -- trusted package/build manifest
     version: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version,
   },
   { instructions: MINNI_INSTRUCTIONS },

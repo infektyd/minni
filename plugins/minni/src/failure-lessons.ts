@@ -13,6 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { sanitizeRecallField, sessionStateKey } from "./recall-state.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { assertWriteTargetUnder } from "./vault.js";
 
 export const POST_TOOL_USE_EVENTS: ReadonlySet<string> = new Set([
@@ -73,10 +74,7 @@ export interface PostToolUseDecisionOutput {
   };
 }
 
-const READ_FLAGS =
-  fs.constants.O_RDONLY |
-  (fs.constants.O_NOFOLLOW ?? 0) |
-  (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 const MAX_CONFIG_FILE_BYTES = 64 * 1024;
 const MAX_OUTPUT_SCAN_CHARS = 100_000;

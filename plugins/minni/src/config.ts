@@ -5,6 +5,8 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 
+import { readRegularFileTextSync } from "./safe-fs.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const PLUGIN_ROOT = path.resolve(__dirname, "..");
@@ -125,6 +127,7 @@ function defaultParentPidResolver(pid: number): number | undefined {
   try {
     const procStat = `/proc/${pid}/stat`;
     if (existsSync(procStat)) {
+      // eslint-disable-next-line no-restricted-syntax -- /proc/<pid>/stat virtual file reports st.size === 0
       const raw = readFileSync(procStat, "utf8");
       const closeParen = raw.lastIndexOf(")");
       if (closeParen >= 0) {
@@ -360,7 +363,9 @@ export function recordActiveSessionWorkspace(
     let existingSessionKey: string | undefined;
     let existingWorkspaceId: string | undefined;
     try {
-      const prior = JSON.parse(readFileSync(target, "utf8")) as Partial<ActiveSessionHintFile>;
+      const rawPrior = readRegularFileTextSync(target);
+      if (rawPrior === undefined) throw new Error("unreadable");
+      const prior = JSON.parse(rawPrior) as Partial<ActiveSessionHintFile>;
       const priorMarker =
         typeof prior?.process_start_marker === "string" ? prior.process_start_marker : undefined;
       const priorAliveMatch = isPidAlive(resolvedHostPid)
@@ -425,12 +430,15 @@ export function recordActiveSessionWorkspace(
         try {
           let updatedAtMs = Number.NaN;
           try {
-            const parsed = JSON.parse(readFileSync(candidatePath, "utf8")) as Record<string, unknown>;
-            if (typeof parsed?.agent_id === "string" && parsed.agent_id !== resolvedAgentId) {
-              continue;
-            }
-            if (typeof parsed?.updated_at === "string") {
-              updatedAtMs = Date.parse(parsed.updated_at);
+            const rawCandidate = readRegularFileTextSync(candidatePath);
+            if (rawCandidate !== undefined) {
+              const parsed = JSON.parse(rawCandidate) as Record<string, unknown>;
+              if (typeof parsed?.agent_id === "string" && parsed.agent_id !== resolvedAgentId) {
+                continue;
+              }
+              if (typeof parsed?.updated_at === "string") {
+                updatedAtMs = Date.parse(parsed.updated_at);
+              }
             }
           } catch {
             // Corrupt JSON falls back to mtime check.
@@ -552,7 +560,9 @@ export function resolveMcpSessionIdentity(
             for (const hintPath of candidateHintPaths) {
               if (!existsSync(hintPath)) continue;
               try {
-                const parsed = JSON.parse(readFileSync(hintPath, "utf8")) as Record<string, unknown>;
+                const rawHint = readRegularFileTextSync(hintPath);
+                if (rawHint === undefined) continue;
+                const parsed = JSON.parse(rawHint) as Record<string, unknown>;
                 const sameAgent =
                   resolvedAgentId === "unknown-agent" ||
                   typeof parsed?.agent_id !== "string" ||
@@ -617,9 +627,9 @@ export function resolveMcpSessionIdentity(
               if (!/^\d+$/.test(pidPart)) continue;
               const pid = Number(pidPart);
               try {
-                const parsed = JSON.parse(
-                  readFileSync(path.join(runtimeDir, entry), "utf8"),
-                ) as Record<string, unknown>;
+                const rawEntry = readRegularFileTextSync(path.join(runtimeDir, entry));
+                if (rawEntry === undefined) continue;
+                const parsed = JSON.parse(rawEntry) as Record<string, unknown>;
                 const parsedMarker =
                   typeof parsed?.process_start_marker === "string"
                     ? parsed.process_start_marker
@@ -735,11 +745,16 @@ export function resolveSessionWorkspaceWithDiag(
       if (existsSync(target)) {
         let parsed: Record<string, unknown> | null = null;
         try {
-          const rawObj: unknown = JSON.parse(readFileSync(target, "utf8"));
-          if (rawObj !== null && typeof rawObj === "object" && !Array.isArray(rawObj)) {
-            parsed = rawObj as Record<string, unknown>;
-          } else {
+          const rawTarget = readRegularFileTextSync(target);
+          if (rawTarget === undefined) {
             missReason = "hint_parse_error";
+          } else {
+            const rawObj: unknown = JSON.parse(rawTarget);
+            if (rawObj !== null && typeof rawObj === "object" && !Array.isArray(rawObj)) {
+              parsed = rawObj as Record<string, unknown>;
+            } else {
+              missReason = "hint_parse_error";
+            }
           }
         } catch {
           missReason = "hint_parse_error";
@@ -793,9 +808,9 @@ export function resolveSessionWorkspaceWithDiag(
             const pidPart = entry.slice(prefix.length, -".json".length);
             if (!/^\d+$/.test(pidPart)) continue;
             try {
-              const parsed = JSON.parse(
-                readFileSync(path.join(runtimeDir, entry), "utf8"),
-              ) as Record<string, unknown>;
+              const rawOther = readRegularFileTextSync(path.join(runtimeDir, entry));
+              if (rawOther === undefined) continue;
+              const parsed = JSON.parse(rawOther) as Record<string, unknown>;
               if (
                 parsed?.agent_id !== resolvedAgentId ||
                 typeof parsed?.host_pid !== "number" ||
@@ -1021,10 +1036,8 @@ export function providersConfigPath(): string {
 export const PROVIDERS_CONFIG_PATH = providersConfigPath();
 
 export function loadProvidersConfig(filePath = providersConfigPath()): ProvidersConfig {
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf8");
-  } catch {
+  const raw = readRegularFileTextSync(filePath);
+  if (raw === undefined) {
     return { ...DEFAULT_PROVIDERS_CONFIG };
   }
   try {
@@ -1116,7 +1129,11 @@ export function resolveCloudApiKey(
       if ((st.mode & 0o077) !== 0) {
         return { error: "cloud_key_denied: apiKeyFile must be mode 0600 (no group/other access)" };
       }
-      const key = readFileSync(resolved, "utf8").trim();
+      const rawKey = readRegularFileTextSync(resolved);
+      if (rawKey === undefined) {
+        return { error: "cloud_key_unavailable: apiKeyFile is not readable" };
+      }
+      const key = rawKey.trim();
       return key ? { key } : { error: "cloud_key_unavailable: apiKeyFile is empty" };
     } catch {
       return { error: "cloud_key_unavailable: apiKeyFile is not readable" };

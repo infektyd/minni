@@ -20,6 +20,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
+
 /** Events whose dispatch opens a use-ledger capture. */
 export const LEDGER_EVENTS: ReadonlySet<string> = new Set([
   "SessionStart",
@@ -35,8 +37,7 @@ export const LEDGER_EVENTS: ReadonlySet<string> = new Set([
 const FLAG = "MINNI_USE_LEDGER";
 /** Same cap as flags.ts: anything larger is not a flags file. */
 const MAX_FLAGS_FILE_BYTES = 64 * 1024;
-const READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 /** The file's MINNI_USE_LEDGER when it is certain, else undefined. Never throws. */
 function fileValue(vaultPath: string): "on" | "off" | undefined {

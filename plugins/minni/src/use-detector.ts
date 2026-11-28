@@ -60,6 +60,7 @@ import path from "node:path";
 
 import { acquireFileLockSync } from "./file-lock.js";
 import { featuresInEffect, flagOn } from "./flags.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { classifyPromptEnvelope } from "./harness-envelope.js";
 import {
   allShingleHashes,
@@ -256,7 +257,7 @@ function escapeRegExp(text: string): string {
  * under the Stop wiring would hold the host up to its Stop timeout) and is
  * then refused by the fstat below; O_NOFOLLOW refuses a symlinked leaf.
  */
-const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 /**
  * A regular file's text, or null: opened non-blocking, judged on the OPENED

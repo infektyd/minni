@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 
 import { readProcessStartMarker as readPortableProcessStartMarker } from "./config.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 
 export const DEFAULT_FILE_LOCK_TIMEOUT_MS = 5_000;
 export const DEFAULT_FILE_LOCK_STALE_MS = 10_000;
@@ -75,8 +76,7 @@ export class FileLockBusyError extends Error {
   }
 }
 
-const READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 const CREATE_LOCK_FLAGS =
   fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
 
@@ -126,6 +126,7 @@ export function isProcessAlive(pid: number): boolean {
 
 function readProcStartMarker(pid: number): string | undefined {
   try {
+    // eslint-disable-next-line no-restricted-syntax -- /proc/<pid>/stat virtual file reports st.size === 0
     const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
     // comm may contain spaces/parens — starttime is field 22, index 19 after ") ".
     const close = raw.lastIndexOf(") ");

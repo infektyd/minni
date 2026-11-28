@@ -22,6 +22,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { deriveWorkspaceIdFromCwd, recordActiveSessionWorkspace } from "./config.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import {
   MEMORY_CONTRACT,
   MINNI_LIFECYCLE_LINE,
@@ -284,10 +285,7 @@ function isFeatureEnabled(vaultPath: string, flagName: LocalFeatureFlag): boolea
   let fd: number | undefined;
   try {
     assertWriteTargetUnder(flagsPath, vaultPath);
-    const openFlags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
+    const openFlags = READ_REGULAR_FLAGS;
     fd = fs.openSync(flagsPath, openFlags);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size <= 0 || st.size > 65_536) return true;
@@ -483,10 +481,7 @@ function readSubagentPendingList(pendingFile: string, vaultPath: string, nowMs: 
   let fd: number | undefined;
   try {
     assertWriteTargetUnder(pendingFile, vaultPath);
-    const openFlags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
+    const openFlags = READ_REGULAR_FLAGS;
     fd = fs.openSync(pendingFile, openFlags);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size <= 0 || st.size > 512 * 1024) return [];

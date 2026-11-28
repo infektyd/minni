@@ -23,6 +23,7 @@ import type { LearningQualityReport } from "./policy.js";
 import { filterSafeVaultResults } from "./task.js";
 import { DEFAULT_AGENT_ID, DEFAULT_VAULT_PATH } from "./config.js";
 import { durabilityOf, type DurabilityKind } from "./durability.js";
+import { READ_REGULAR_FLAGS, readRegularFileTextSync } from "./safe-fs.js";
 import { FileLockBusyError, withFileLock } from "./file-lock.js";
 import { stripHarnessBlocks } from "./prompt-class.js";
 // Type-only: use-report.ts imports FROM this module, so the runtime import
@@ -1763,11 +1764,7 @@ async function refuseSymlink(filePath: string, kind: "seed" | "append"): Promise
 }
 
 async function readRegularTextFile(filePath: string): Promise<string> {
-  const flags =
-    fs.constants.O_RDONLY |
-    (fs.constants.O_NOFOLLOW ?? 0) |
-    (fs.constants.O_NONBLOCK ?? 0);
-  const fh = await open(filePath, flags);
+  const fh = await open(filePath, READ_REGULAR_FLAGS);
   try {
     const st = await fh.stat();
     if (!st.isFile()) {
@@ -3227,8 +3224,7 @@ export function countVaultNotes(vaultPath: string): number | null {
   }
 }
 
-const DF_NOTE_READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const DF_NOTE_READ_FLAGS = READ_REGULAR_FLAGS;
 
 /**
  * One note's text for the DF recount, `title + "\n" + markdown` exactly as
@@ -4338,7 +4334,8 @@ function lookupHandleIndexRelPathSync(
   const tryIndexFile = (indexPath: string): string | null => {
     try {
       assertWriteTargetUnder(indexPath, vaultPath);
-      const raw = fs.readFileSync(indexPath, "utf8");
+      const raw = readRegularFileTextSync(indexPath);
+      if (raw === undefined) return null;
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
       const mapObj =
@@ -5786,11 +5783,7 @@ export function readLayer1BootFileSync(vaultPath: string): string | null {
   let fd: number | undefined;
   try {
     assertWriteTargetUnder(bootPath, vaultPath);
-    const flags =
-      fs.constants.O_RDONLY |
-      (fs.constants.O_NOFOLLOW ?? 0) |
-      (fs.constants.O_NONBLOCK ?? 0);
-    fd = fs.openSync(bootPath, flags);
+    fd = fs.openSync(bootPath, READ_REGULAR_FLAGS);
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size <= 0) return null;
     const cap = Math.min(st.size, LAYER1_SHELF_MAX_BYTES);

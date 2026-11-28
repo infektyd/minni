@@ -10,11 +10,12 @@
 // module while `harness-envelope.ts` and `harness-envelope-rules.ts` re-export
 // from here for the ledger capture and detector paths.
 import { createHash, randomUUID } from "node:crypto";
-import fs, { constants as fsConstants } from "node:fs";
+import fs from "node:fs";
 import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { assertWriteTargetUnder } from "./vault.js";
 
 // ---------------------------------------------------------------------------
@@ -511,8 +512,7 @@ const SESSION_KEY_PATTERN = /^[0-9A-Za-z_-]{1,8}$/;
 const MAX_PID_CHARS = 128;
 /** A legitimate file is well under 1 MB (500 entries); anything past this is not ours. */
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const READ_FLAGS =
-  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 export function promptTemplatesPath(vaultPath: string): string {
   return path.join(vaultPath, PROMPT_TEMPLATES_RELPATH);

@@ -4,7 +4,6 @@ import {
   existsSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -26,6 +25,7 @@ import {
   tryReclaimStaleFileLockSync,
   withFileLockSync,
 } from "./file-lock.js";
+import { readRegularFileTextSync } from "./safe-fs.js";
 
 export type AfmProviderMode = "auto" | "bridge" | "native" | "off";
 export type AfmProvider = "bridge" | "native" | "off";
@@ -568,7 +568,9 @@ function rememberL1Probe(key: string, entry: GenerationProbeEntry): void {
 function readPersistentProbeEntries(): Record<string, PersistedProbeEntry> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(probeCacheFilePath(), "utf8"));
+    const raw = readRegularFileTextSync(probeCacheFilePath());
+    if (raw === undefined) return {};
+    parsed = JSON.parse(raw);
   } catch {
     return {};
   }

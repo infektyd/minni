@@ -50,6 +50,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { DF_SNAPSHOT_RELPATH, useTokens, writeDfSnapshot } from "./use-detector.js";
 import { assertWriteTargetUnder, countVaultNotes, listVaultNoteRelPaths, readVaultNoteTextForDf } from "./vault.js";
 
@@ -76,7 +77,7 @@ const MAX_STATE_BYTES = 64 * 1024;
 const FUTURE_SLACK_MS = 5 * 60 * 1000;
 const PASS_KIND = "df-recount-pass";
 const STATE_KIND = "df-recount-state";
-const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 interface PassState {
   v: 2;

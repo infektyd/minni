@@ -38,6 +38,19 @@ export default tseslint.config(
       ],
       "@typescript-eslint/no-empty-object-type": "off",
       "@typescript-eslint/no-wrapper-object-types": "off",
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "CallExpression[callee.name='readFileSync']",
+          message:
+            "Use readRegularFileTextSync() / readRegularFileSync() from ./safe-fs.js instead of unbounded readFileSync().",
+        },
+        {
+          selector: "CallExpression[callee.property.name='readFileSync']",
+          message:
+            "Use readRegularFileTextSync() / readRegularFileSync() from ./safe-fs.js instead of unbounded readFileSync().",
+        },
+      ],
     },
   },
   {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { stat, readdir } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -31,6 +31,7 @@ import {
 } from "./vault.js";
 import type { VaultSearchResult } from "./vault.js";
 import { durabilityOf } from "./durability.js";
+import { readRegularFileSync } from "./safe-fs.js";
 import { readSessionHandle, sessionStateKey, vaultHandleForPath } from "./recall-state.js";
 
 export interface JsonResult<T = unknown> {
@@ -458,8 +459,9 @@ export function isRecallNoiseLastEnabled(vaultPath?: string): boolean {
   try {
     const flagsPath = path.join(vaultPath, ".runtime", "flags.json");
     assertWriteTargetUnder(flagsPath, vaultPath);
-    const raw = readFileSync(flagsPath, "utf8");
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const readResult = readRegularFileSync(flagsPath, { maxBytes: 64 * 1024 });
+    if (!readResult.ok) return true;
+    const parsed = JSON.parse(readResult.text) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       if (parsed.MINNI_RECALL_NOISE_LAST === "off") return false;
       if (parsed.MINNI_RECALL_NOISE_LAST === "on") return true;

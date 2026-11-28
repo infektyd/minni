@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { LEDGER_RELDIR, containedDir } from "./use-ledger.js";
 import { assertWriteTargetUnder } from "./vault.js";
 
@@ -58,8 +59,7 @@ const DETECTOR_LOCK_STALE_MS = 30_000;
 const MAX_DETECTOR_STATE_BYTES = 8 * 1024 * 1024;
 const DETECTOR_STATE_VERSION = 1;
 
-const READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 function errorCode(error: unknown): unknown {
   return (error as { code?: unknown } | null)?.code;

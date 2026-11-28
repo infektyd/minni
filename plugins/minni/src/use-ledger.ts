@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { featuresInEffect, flagOn } from "./flags.js";
 import { deferUntilDelivered } from "./hook-delivery.js";
 import { sanitizeRecallField } from "./recall-state.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import { assertWriteTargetUnder } from "./vault.js";
 
 export const LEDGER_VERSION = 5;
@@ -401,6 +402,7 @@ export function buildStamp(): BuildStamp | null {
   buildCache = null;
   try {
     const file = fileURLToPath(new URL("./build-manifest.json", import.meta.url));
+    // eslint-disable-next-line no-restricted-syntax -- trusted build manifest
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown> | null;
     if (raw && typeof raw === "object" && typeof raw.version === "string" && typeof raw.git_sha === "string") {
       buildCache = {
@@ -958,7 +960,7 @@ export function parseLedgerText(text: string): LedgerFileRead {
 // receipt's use counts, and the host waits for the hook to exit). The kind and
 // size are judged on the OPENED descriptor, so a swap after any earlier stat is
 // still refused.
-const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 /**
  * Read one day file, skipping torn and malformed lines. Missing, not a regular

@@ -49,6 +49,7 @@ import { asString } from "./hook-utils.js";
 import { LEDGER_EVENTS } from "./ledger-gate.js";
 import { extractStrongRecall, sanitizeRecallField, selectPointerHits } from "./recall-state.js";
 import type { RecallState, StrongRecall } from "./recall-state.js";
+import { READ_REGULAR_FLAGS } from "./safe-fs.js";
 import {
   appendLedgerRows,
   buildResetRow,
@@ -217,8 +218,7 @@ function sessionDir(capture: UseCapture, create: boolean): string | null {
   return containedDir(capture.vaultPath, [...SESSION_RELDIR.split(path.sep), capture.context.session_key], create);
 }
 
-const READ_FLAGS =
-  fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+const READ_FLAGS = READ_REGULAR_FLAGS;
 
 /**
  * A small JSON side file, or undefined when it is absent, not a regular file

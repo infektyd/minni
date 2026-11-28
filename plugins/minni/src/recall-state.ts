@@ -25,6 +25,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 
 import type { RecallResponse } from "./daemon_transport.js";
 import { durabilityOf } from "./durability.js";
+import { readRegularFileTextSync } from "./safe-fs.js";
 import type { VaultSearchResult } from "./vault.js";
 import { assertWriteTargetUnder } from "./vault.js";
 
@@ -1361,10 +1362,12 @@ export async function recordSessionHandles(
     let existing: Record<string, SessionHandleEntry> = {};
     try {
       assertWriteTargetUnder(handlesPath, vaultPath);
-      const raw = fs.readFileSync(handlesPath, "utf8");
-      const parsed = JSON.parse(raw) as SessionHandlesFile;
-      if (parsed && parsed.v === 1 && parsed.handles && typeof parsed.handles === "object") {
-        existing = { ...parsed.handles };
+      const raw = readRegularFileTextSync(handlesPath);
+      if (raw !== undefined) {
+        const parsed = JSON.parse(raw) as SessionHandlesFile;
+        if (parsed && parsed.v === 1 && parsed.handles && typeof parsed.handles === "object") {
+          existing = { ...parsed.handles };
+        }
       }
     } catch {
       // Start fresh.
@@ -1416,10 +1419,12 @@ export async function recordSessionHandles(
       assertWriteTargetUnder(rootHandlesPath, vaultPath);
       let rootMap: Record<string, unknown> = {};
       try {
-        const rawRoot = fs.readFileSync(rootHandlesPath, "utf8");
-        const parsedRoot = JSON.parse(rawRoot) as unknown;
-        if (parsedRoot && typeof parsedRoot === "object" && !Array.isArray(parsedRoot)) {
-          rootMap = { ...(parsedRoot as Record<string, unknown>) };
+        const rawRoot = readRegularFileTextSync(rootHandlesPath);
+        if (rawRoot !== undefined) {
+          const parsedRoot = JSON.parse(rawRoot) as unknown;
+          if (parsedRoot && typeof parsedRoot === "object" && !Array.isArray(parsedRoot)) {
+            rootMap = { ...(parsedRoot as Record<string, unknown>) };
+          }
         }
       } catch {
         rootMap = {};
@@ -1505,7 +1510,8 @@ export async function readSessionHandle(
   const tryReadHandlesFile = (filePath: string): SessionHandleEntry | null => {
     try {
       assertWriteTargetUnder(filePath, vaultPath);
-      const raw = fs.readFileSync(filePath, "utf8");
+      const raw = readRegularFileTextSync(filePath);
+      if (raw === undefined) return null;
       const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
       const mapObj =
@@ -1577,7 +1583,8 @@ function readResetMarkerId(vaultPath: string, sessionKey: string): string | null
   try {
     const resetPath = path.join(ledgerDir, "main.reset");
     assertWriteTargetUnder(resetPath, vaultPath);
-    const raw = fs.readFileSync(resetPath, "utf8");
+    const raw = readRegularFileTextSync(resetPath);
+    if (raw === undefined) return null;
     const parsed = JSON.parse(raw) as { reset_id?: unknown };
     if (parsed && typeof parsed.reset_id === "string" && parsed.reset_id.trim()) {
       return parsed.reset_id.trim();
@@ -1612,16 +1619,18 @@ export async function readSessionSurfacedState(
   );
   try {
     assertWriteTargetUnder(stateCountersPath, vaultPath);
-    const raw = fs.readFileSync(stateCountersPath, "utf8");
-    const parsed = JSON.parse(raw) as SessionCountersFile;
-    if (parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0) {
-      prevTurnIx = parsed.turn_ix;
-      if (typeof parsed.reset_id === "string" && parsed.reset_id.trim()) {
-        stateResetId = parsed.reset_id.trim();
-      }
-      if (parsed.surfaced && typeof parsed.surfaced === "object") {
-        surfaced = { ...parsed.surfaced };
-        hasExistingSurfaced = Object.keys(surfaced).length > 0;
+    const raw = readRegularFileTextSync(stateCountersPath);
+    if (raw !== undefined) {
+      const parsed = JSON.parse(raw) as SessionCountersFile;
+      if (parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0) {
+        prevTurnIx = parsed.turn_ix;
+        if (typeof parsed.reset_id === "string" && parsed.reset_id.trim()) {
+          stateResetId = parsed.reset_id.trim();
+        }
+        if (parsed.surfaced && typeof parsed.surfaced === "object") {
+          surfaced = { ...parsed.surfaced };
+          hasExistingSurfaced = Object.keys(surfaced).length > 0;
+        }
       }
     }
   } catch {
@@ -1633,15 +1642,17 @@ export async function readSessionSurfacedState(
     try {
       const ledgerCountersPath = path.join(ledgerDir, "counters.json");
       assertWriteTargetUnder(ledgerCountersPath, vaultPath);
-      const raw = fs.readFileSync(ledgerCountersPath, "utf8");
-      const parsed = JSON.parse(raw) as SessionCountersFile;
-      if (parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0) {
-        if (!stateResetId && typeof parsed.reset_id === "string" && parsed.reset_id.trim()) {
-          stateResetId = parsed.reset_id.trim();
-        }
-        if (parsed.surfaced && typeof parsed.surfaced === "object") {
-          surfaced = { ...parsed.surfaced, ...surfaced };
-          hasExistingSurfaced = Object.keys(surfaced).length > 0;
+      const raw = readRegularFileTextSync(ledgerCountersPath);
+      if (raw !== undefined) {
+        const parsed = JSON.parse(raw) as SessionCountersFile;
+        if (parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0) {
+          if (!stateResetId && typeof parsed.reset_id === "string" && parsed.reset_id.trim()) {
+            stateResetId = parsed.reset_id.trim();
+          }
+          if (parsed.surfaced && typeof parsed.surfaced === "object") {
+            surfaced = { ...parsed.surfaced, ...surfaced };
+            hasExistingSurfaced = Object.keys(surfaced).length > 0;
+          }
         }
       }
     } catch {
@@ -1734,7 +1745,8 @@ function mirrorSurfacedToLedgerCounters(
   try {
     assertWriteTargetUnder(countersPath, vaultPath);
     if (!fs.existsSync(countersPath)) return;
-    const raw = fs.readFileSync(countersPath, "utf8");
+    const raw = readRegularFileTextSync(countersPath);
+    if (raw === undefined) return;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     // Never overwrite a corrupt counters.json (preserves F8 review invariant).
     if (
@@ -1877,18 +1889,20 @@ export async function clearSessionSurfacedOnReset(
     );
     assertWriteTargetUnder(stateCountersPath, vaultPath);
     if (fs.existsSync(stateCountersPath)) {
-      const raw = fs.readFileSync(stateCountersPath, "utf8");
-      const parsed = JSON.parse(raw) as SessionCountersFile;
-      const turnIx =
-        parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0
-          ? parsed.turn_ix
-          : 0;
-      writeJsonAtomicSync(stateCountersPath, vaultPath, {
-        v: 1,
-        turn_ix: turnIx,
-        reset_id: nextResetId,
-        surfaced: {},
-      });
+      const raw = readRegularFileTextSync(stateCountersPath);
+      if (raw !== undefined) {
+        const parsed = JSON.parse(raw) as SessionCountersFile;
+        const turnIx =
+          parsed && parsed.v === 1 && Number.isSafeInteger(parsed.turn_ix) && parsed.turn_ix >= 0
+            ? parsed.turn_ix
+            : 0;
+        writeJsonAtomicSync(stateCountersPath, vaultPath, {
+          v: 1,
+          turn_ix: turnIx,
+          reset_id: nextResetId,
+          surfaced: {},
+        });
+      }
     }
   } catch {
     // Ignore.
