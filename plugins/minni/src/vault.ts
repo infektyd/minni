@@ -180,6 +180,16 @@ export interface VaultSearchResult {
   coveredDistinctive?: number;
 }
 
+/**
+ * Branded subtype of `VaultSearchResult` guaranteed to have passed the
+ * `privacyLevel === "safe"` gate (both authored frontmatter and heuristic
+ * defense-in-depth). Produced by `searchSafeVaultNotes` and
+ * `filterSafeVaultResults`.
+ */
+export type SafeVaultResult = VaultSearchResult & {
+  readonly __safeVaultBrand?: unique symbol;
+};
+
 const VAULT_DIRS = [
   "raw",
   "wiki",
@@ -3999,12 +4009,13 @@ function updateVaultSearchCacheOnWrite(
   cached.builtAtMs = Date.now();
 }
 
-export async function searchVaultNotes(
+async function searchVaultNotesInternal(
   vaultPath: string,
   query: string,
   limit = 5,
   agentId?: string | VaultSearchOptions,
   options: VaultSearchOptions = {},
+  filterSafe = false,
 ): Promise<VaultSearchResult[]> {
   const resolvedAgentId = typeof agentId === "string" ? agentId : undefined;
   const resolvedOptions =
@@ -4207,7 +4218,15 @@ export async function searchVaultNotes(
     );
   }
 
-  return scored.slice(0, limit).map(({ entry, score, gate }) => {
+  const toResult = ({
+    entry,
+    score,
+    gate,
+  }: {
+    entry: CachedVaultNoteEntry;
+    score: number;
+    gate?: UpsGateEvaluation;
+  }): VaultSearchResult => {
     const base: VaultSearchResult = {
       notePath: entry.notePath,
       relativePath: entry.relativePath,
@@ -4228,7 +4247,61 @@ export async function searchVaultNotes(
       base.coveredDistinctive = gate.coveredDistinctive;
     }
     return base;
-  });
+  };
+
+  if (!filterSafe) {
+    return scored.slice(0, limit).map(toResult);
+  }
+
+  // Filter-before-cap: walk scored candidates in rank order, dropping any
+  // non-safe note (authored frontmatter OR heuristic escalation via
+  // filterSafeVaultResults) BEFORE enforcing `limit`, so higher-scoring
+  // private/local-only notes can never crowd out safe matches.
+  const safeResults: SafeVaultResult[] = [];
+  for (const item of scored) {
+    if (safeResults.length >= limit) break;
+    if (item.entry.privacy !== undefined && item.entry.privacy !== "safe") {
+      continue;
+    }
+    const candidate = toResult(item);
+    const passed = filterSafeVaultResults([candidate]);
+    if (passed.length > 0) {
+      safeResults.push(passed[0]);
+    }
+  }
+  return safeResults;
+}
+
+export async function searchVaultNotes(
+  vaultPath: string,
+  query: string,
+  limit = 5,
+  agentId?: string | VaultSearchOptions,
+  options: VaultSearchOptions = {},
+): Promise<VaultSearchResult[]> {
+  return searchVaultNotesInternal(vaultPath, query, limit, agentId, options, false);
+}
+
+/**
+ * Model-facing vault search: scores candidates and filters to
+ * `privacyLevel === "safe"` (matching `filterSafeVaultResults`) BEFORE
+ * applying `limit`, eliminating private-note crowd-out.
+ */
+export async function searchSafeVaultNotes(
+  vaultPath: string,
+  query: string,
+  limit = 5,
+  agentId?: string | VaultSearchOptions,
+  options: VaultSearchOptions = {},
+): Promise<SafeVaultResult[]> {
+  return (await searchVaultNotesInternal(
+    vaultPath,
+    query,
+    limit,
+    agentId,
+    options,
+    true,
+  )) as SafeVaultResult[];
 }
 
 const BUILTIN_FAILURE_LESSONS_BY_HANDLE: Readonly<

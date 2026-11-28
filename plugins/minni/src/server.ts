@@ -38,7 +38,6 @@ import {
 import {
   buildHandoffPacket,
   extractScarTissue,
-  filterSafeVaultResults,
   type ScarTissueEntry,
 } from "./task.js";
 import {
@@ -62,7 +61,7 @@ import {
 import {
   auditTail,
   recordAudit,
-  searchVaultNotes,
+  searchSafeVaultNotes,
   vaultFirstLearn,
 } from "./vault.js";
 import { wrapEnvelope } from "./agent_envelope.js";
@@ -96,11 +95,6 @@ import { MINNI_INSTRUCTIONS } from "./mcp-instructions.js";
 import { useStatusBlock } from "./use-report.js";
 
 export { MINNI_INSTRUCTIONS };
-
-// #339: searchVaultNotes reads/scores/snippets every markdown file in the
-// vault's wiki tree regardless of `limit` — the limit is a post-scoring
-// slice only, so asking for more than the final cap costs nothing extra.
-const VAULT_SEARCH_OVERFETCH_MULTIPLIER = 3;
 
 // §4.5 (P1-3, N4): Keep an open read-only file descriptor to resolved server.js
 // for the lifetime of the process so `lsof -Fn -p <pid>` deterministically lists
@@ -342,15 +336,13 @@ server.registerTool(
     const vaultResultCap = Math.min(limit ?? 5, 8);
     const noiseLast = isRecallNoiseLastEnabled(DEFAULT_VAULT_PATH);
     const vaultResults = !identityDenied && shouldPrescanVault(daemonOk, includeVault !== false, daemonEmpty)
-      ? filterSafeVaultResults(
-          await searchVaultNotes(
-            DEFAULT_VAULT_PATH,
-            query,
-            vaultResultCap * VAULT_SEARCH_OVERFETCH_MULTIPLIER,
-            undefined,
-            { rank: noiseLast ? "noise_last" : "legacy" },
-          ),
-        ).slice(0, vaultResultCap)
+      ? await searchSafeVaultNotes(
+          DEFAULT_VAULT_PATH,
+          query,
+          vaultResultCap,
+          undefined,
+          { rank: noiseLast ? "noise_last" : "legacy" },
+        )
       : [];
     const degradeText = await recallCrossAgentDegrade(
       { query, layer, limit, workspaceId: effectiveWorkspaceId, agentId: DEFAULT_AGENT_ID },

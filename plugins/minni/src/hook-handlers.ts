@@ -236,7 +236,7 @@ import {
   readReassertPending,
   recordAudit,
   resolveInboxHandoffContext,
-  searchVaultNotes,
+  searchSafeVaultNotes,
   sessionReceipt,
   settleReassertedInboxEntries,
   writeInbox,
@@ -2722,8 +2722,7 @@ export function createHookHandlers(
     // lower-scored safe note. Left as a follow-up (adversarial review
     // finding) rather than expanding this fix's scope.
     const VAULT_RESULT_LIMIT = 6;
-    const VAULT_SEARCH_OVERFETCH = 18;
-    let vaultResults: Awaited<ReturnType<typeof searchVaultNotes>> = [];
+    let vaultResults: Awaited<ReturnType<typeof searchSafeVaultNotes>> = [];
     let recall: Awaited<ReturnType<typeof recallMemory>> = {
       ok: true as const,
       data: { results: [] },
@@ -2769,14 +2768,14 @@ export function createHookHandlers(
       // vault scan seeds missing vault files) after this handler answers.
       const recallBudgetSpent = remainingMs() <= 0;
       const hasQuery = Boolean(recallQuery.trim());
-      const [vaultResultsRaw, recallRaw] = !hasQuery
+      const [vaultResultsSafe, recallRaw] = !hasQuery
         ? [
-            [] as Awaited<ReturnType<typeof searchVaultNotes>>,
+            [] as Awaited<ReturnType<typeof searchSafeVaultNotes>>,
             { ok: true as const, data: { results: [] } } as Awaited<ReturnType<typeof recallMemory>>,
           ]
         : recallBudgetSpent
           ? [
-              [] as Awaited<ReturnType<typeof searchVaultNotes>>,
+              [] as Awaited<ReturnType<typeof searchSafeVaultNotes>>,
               { ok: false as const, error: JSON_RPC_TIMEOUT_ERROR } as Awaited<
                 ReturnType<typeof recallMemory>
               >,
@@ -2787,10 +2786,12 @@ export function createHookHandlers(
                 // the prefix index the "index" path builds would be paid on every
                 // prompt for a single query. Same candidates, same results — see
                 // VaultSearchCandidates in vault.ts.
-                searchVaultNotes(
+                // searchSafeVaultNotes filters to privacyLevel === "safe" BEFORE
+                // applying VAULT_RESULT_LIMIT so private notes never crowd out safe ones.
+                searchSafeVaultNotes(
                   config.vaultPath,
                   recallQuery,
-                  VAULT_SEARCH_OVERFETCH,
+                  VAULT_RESULT_LIMIT,
                   config.agentId,
                   upsRankV2
                     ? {
@@ -2822,18 +2823,7 @@ export function createHookHandlers(
                 { ok: false as const, error: JSON_RPC_TIMEOUT_ERROR },
               ),
             ]);
-      // SEC-006 (found during #283 review): searchVaultNotes returns every
-      // match regardless of privacy level — only `filterSafeVaultResults`
-      // keeps `local-only`/`private` notes and privacy-heuristic escalations
-      // (secrets/tokens/paths, see task.ts privacyForSource) out of the
-      // model-facing recall pointer, the
-      // persisted recall-state top_hits, and the PreToolUse guard's deny-
-      // reason text (all three read from `strong`/`vaultResults` below). This
-      // filter existed in claude-code's pre-#283 hook.ts but was never ported
-      // here when codex/grok-build/cursor/gemini/kilocode were extracted onto
-      // this factory — every platform sharing this handler has been leaking
-      // non-safe notes into UserPromptSubmit. Fixed once, for all six.
-      vaultResults = filterSafeVaultResults(vaultResultsRaw).slice(0, VAULT_RESULT_LIMIT);
+      vaultResults = vaultResultsSafe;
       recall = recallRaw;
       // "Ran out of time" is NOT "there is nothing" — only a real answer may drive
       // the weak-turn path below, which CLEARS recall-state.
@@ -3778,9 +3768,9 @@ export function createHookHandlers(
           extraPaths.length > 0
             ? `${claimedPending.prompt.trim()} ${extraPaths.join(" ")}`
             : claimedPending.prompt.trim();
-        const [vaultRaw, recall] = await Promise.all([
+        const [vaultSafe, recall] = await Promise.all([
           withBudget(
-            searchVaultNotes(config.vaultPath, taskPrompt, 12, config.agentId, {
+            searchSafeVaultNotes(config.vaultPath, taskPrompt, 4, config.agentId, {
               candidates: "scan",
             }),
             SUBAGENT_RECALL_BUDGET_MS,
@@ -3801,7 +3791,7 @@ export function createHookHandlers(
             { ok: false as const, error: JSON_RPC_TIMEOUT_ERROR },
           ),
         ]);
-        safeVaultResults = filterSafeVaultResults(vaultRaw).slice(0, 4);
+        safeVaultResults = vaultSafe;
         taskRecallData = recall.ok ? recall.data : undefined;
         taskStrong = extractStrongRecall(taskRecallData, safeVaultResults, threshold, 2);
       }

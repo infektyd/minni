@@ -16,8 +16,8 @@ import type { JsonResult, RecallResponse } from "./daemon_transport.js";
 import { isInstructionLike } from "./safety.js";
 import { redactText } from "./redaction.js";
 import { durabilityOf } from "./durability.js";
-import { recordAudit, searchVaultNotes } from "./vault.js";
-import type { PrivacyLevel, VaultSearchOptions, VaultSearchResult } from "./vault.js";
+import { recordAudit, searchSafeVaultNotes, searchVaultNotes } from "./vault.js";
+import type { PrivacyLevel, SafeVaultResult, VaultSearchOptions, VaultSearchResult } from "./vault.js";
 
 export type TaskProfile = "compact" | "standard" | "deep";
 export type SourceAuthority = "schema" | "handoff" | "decision" | "session" | "concept" | "daemon" | "vault";
@@ -495,8 +495,8 @@ function privacyForSource(result: VaultSearchResult): { privacyLevel: PrivacyLev
 }
 
 /** SEC-006: only privacy:safe vault hits may enter recall/hook surfaces. */
-export function filterSafeVaultResults(results: VaultSearchResult[]): VaultSearchResult[] {
-  return results.filter((result) => privacyForSource(result).privacyLevel === "safe");
+export function filterSafeVaultResults(results: VaultSearchResult[]): SafeVaultResult[] {
+  return results.filter((result) => privacyForSource(result).privacyLevel === "safe") as SafeVaultResult[];
 }
 
 function authorityPoints(authority: SourceAuthority): number {
@@ -1251,7 +1251,16 @@ export async function prepareTask(input: PrepareTaskInput, deps: PrepareTaskDeps
   const afmUrl = input.afmPrepareUrl ?? AFM_PREPARE_TASK_URL;
   const afmRequested = input.useAfm === true;
   const afmProviderMode = resolveProviderMode(input.afmProviderMode);
-  const search = deps.searchVault ?? searchVaultNotes;
+  const search = deps.searchVault
+    ? async (
+        vp: string,
+        q: string,
+        lim?: number,
+        aid?: string | VaultSearchOptions,
+        opts?: VaultSearchOptions,
+      ): Promise<SafeVaultResult[]> =>
+        filterSafeVaultResults(await deps.searchVault!(vp, q, lim, aid, opts))
+    : searchSafeVaultNotes;
   const recall = deps.recall ?? recallMemory;
   const afmPrepare = deps.afmPrepare ?? callAfmPrepareTask;
   const checkAfmHealth = deps.afmHealth ?? afmHealth;
@@ -1563,7 +1572,16 @@ export async function buildHandoffPacket(
   const agentId = input.agentId ?? DEFAULT_AGENT_ID;
   const workspaceId = input.workspaceId ?? DEFAULT_WORKSPACE_ID;
   const limit = Math.max(1, Math.min(input.limit ?? 5, 12));
-  const search = deps.searchVault ?? searchVaultNotes;
+  const search = deps.searchVault
+    ? async (
+        vp: string,
+        q: string,
+        lim?: number,
+        aid?: string | VaultSearchOptions,
+        opts?: VaultSearchOptions,
+      ): Promise<SafeVaultResult[]> =>
+        filterSafeVaultResults(await deps.searchVault!(vp, q, lim, aid, opts))
+    : searchSafeVaultNotes;
   const recall = deps.recall ?? recallMemory;
   const budget = resolveBudget("compact", undefined);
 
