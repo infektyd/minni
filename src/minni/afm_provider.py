@@ -73,32 +73,20 @@ def native_available(helper_path: Optional[Path] = None) -> bool:
 def _safe_status_error(error: Optional[str]) -> Optional[str]:
     if not error:
         return None
-    text = str(error)
-    # SEC (P3): strip auth headers / bearer tokens / API keys before anything
-    # can reach status, audit, or error output (mirror of afm.ts safeError).
-    # Key names and values may be JSON-quoted (serialized header dumps), so
-    # quotes around the name and separator are tolerated.
-    text = re.sub(
-        r"\b(authorization|proxy-authorization)\b[\"']?\s*[:=]\s*[\"']?(?:bearer\s+|basic\s+)?[^\s\"',;)]+",
-        r"\1=[redacted]",
-        text,
-        flags=re.IGNORECASE,
+    from minni.redaction import redact_text
+
+    # Delegate secret and local-path scrubbing to canonical minni.redaction
+    # first, then scrub AFM-specific local artifact filenames and cap length.
+    text, _ = redact_text(
+        str(error),
+        secret_placeholder="[redacted]",
+        short_sk_placeholder="[redacted-key]",
+        compact_key_placeholder="[redacted]",
+        path_placeholder="[local-path]",
+        adapter_placeholder="[adapter]",
+        include_tmp=True,
+        include_extra_system_paths=True,
     )
-    text = re.sub(r"\bbearer\s+[A-Za-z0-9._~+/=-]{8,}", "bearer [redacted]", text, flags=re.IGNORECASE)
-    text = re.sub(
-        r"\b(x-api-key|api[-_]?key|apikey|access[-_]?token|secret[-_]?key)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;)]+",
-        r"\1=[redacted]",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted-key]", text)
-    text = re.sub(r"/(?:Users|Volumes|private|var|tmp|Library)/[^\s\"')]+", "[local-path]", text)
-    # Windows drive-letter paths (C:\Users\..., D:/data/...) — the POSIX pattern
-    # above only matches forward-slash unix paths, so Windows paths leaked raw.
-    # \b avoids eating multi-letter URL schemes (http:// etc., where the letter
-    # before ':' is not a word boundary).
-    text = re.sub(r"\b[A-Za-z]:[\\/][^\s\"')]+", "[local-path]", text)
-    text = re.sub(r"[^\s\"')]+\.fmadapter\b", "[adapter]", text)
     text = re.sub(r"[^\s\"')]+\.(?:db|sqlite|sqlite3|faiss|index|plist)\b", "[local-artifact]", text)
     return text[:240]
 

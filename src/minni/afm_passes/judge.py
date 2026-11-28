@@ -26,21 +26,26 @@ from minni.afm_chunking import (
     split_text,
 )
 from minni.afm_provider import invoke_native_afm, resolve_afm_mode
+from minni.redaction import redact_secrets
 from minni.safety import is_instruction_like
 
 logger = logging.getLogger("minni.afm.judge")
 
 DecisionType = Literal["accept", "reject", "redact", "inconclusive"]
 
-# Regex patterns for high-confidence secrets and credentials
-_SECRET_PATTERNS = [
-    re.compile(
-        r"\b(password|passwd|secret|credential|token|api[_-]?key|private[_-]?key|access[_-]?token)\s*[:=]\s*\S+",
-        re.IGNORECASE,
+# Labeled regex patterns for high-confidence secrets and credentials (used to
+# produce non-leaking kind labels alongside canonical redact_secrets).
+_SECRET_PATTERNS: List[tuple[str, re.Pattern[str]]] = [
+    (
+        "credential_assignment",
+        re.compile(
+            r"\b(password|passwd|secret|credential|token|api[_-]?key|private[_-]?key|access[_-]?token)\s*[:=]\s*\S+",
+            re.IGNORECASE,
+        ),
     ),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE),
-    re.compile(r"-----BEGIN\s+([A-Z0-9_-]+\s+)?PRIVATE\s+KEY-----", re.IGNORECASE),
+    ("sk_token", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
+    ("bearer_token", re.compile(r"\bbearer\s+[A-Za-z0-9._~+/=-]{16,}\b", re.IGNORECASE)),
+    ("private_key", re.compile(r"-----BEGIN\s+([A-Z0-9_-]+\s+)?PRIVATE\s+KEY-----", re.IGNORECASE)),
 ]
 
 
@@ -132,12 +137,13 @@ _GLOBAL_BREAKER = CircuitBreaker(failure_threshold=3, cooldown_seconds=300.0)
 
 
 def scan_for_secrets(text: str) -> Optional[str]:
-    """Scan candidate text for credential and key patterns."""
-    for pat in _SECRET_PATTERNS:
-        m = pat.search(text)
-        if m:
-            matched_snippet = m.group(0)[:30]
-            return f"secret pattern matched: {matched_snippet}..."
+    """Scan candidate text for credential and key patterns without echoing secret bytes."""
+    for kind, pat in _SECRET_PATTERNS:
+        if pat.search(text):
+            return f"secret pattern matched ({kind})"
+    _, changed = redact_secrets(text)
+    if changed:
+        return "secret pattern matched (canonical_secret)"
     return None
 
 

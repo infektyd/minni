@@ -25,6 +25,7 @@ import {
   tryReclaimStaleFileLockSync,
   withFileLockSync,
 } from "./file-lock.js";
+import { redactText } from "./redaction.js";
 import { readRegularFileTextSync } from "./safe-fs.js";
 
 export type AfmProviderMode = "auto" | "bridge" | "native" | "off";
@@ -137,17 +138,17 @@ function nativeHealthReported(health: JsonResult | undefined): boolean {
 
 export function safeError(error: unknown): string | undefined {
   if (typeof error !== "string" || error.length === 0) return undefined;
-  return error
-    // SEC (P3): strip auth headers / bearer tokens / API keys before anything
-    // can reach status, audit, or error output. Key names and values may be
-    // JSON-quoted (serialized header dumps), so quotes around the name and
-    // separator are tolerated.
-    .replace(/\b(authorization|proxy-authorization)\b["']?\s*[:=]\s*["']?(?:bearer\s+|basic\s+)?[^\s"',;)]+/gi, "$1=[redacted]")
-    .replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "bearer [redacted]")
-    .replace(/\b(x-api-key|api[-_]?key|apikey|access[-_]?token|secret[-_]?key)\b["']?\s*[:=]\s*["']?[^\s"',;)]+/gi, "$1=[redacted]")
-    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted-key]")
-    .replace(/\/(?:Users|Volumes|private|var|tmp|Library)\/[^\s"',)]+/g, "[local-path]")
-    .replace(/[^\s"',)]+\.fmadapter\b/g, "[adapter]")
+  // Delegate secret and local-path scrubbing to canonical redaction.ts first,
+  // then scrub AFM-specific local artifact filenames and cap length.
+  const { text } = redactText(error, {
+    secretPlaceholder: "[redacted]",
+    shortSkPlaceholder: "[redacted-key]",
+    pathPlaceholder: "[local-path]",
+    adapterPlaceholder: "[adapter]",
+    includeTmp: true,
+    includeExtraSystemPaths: true,
+  });
+  return text
     .replace(/[^\s"',)]+\.(?:db|sqlite|sqlite3|faiss|index|plist)\b/g, "[local-artifact]")
     .slice(0, 240);
 }

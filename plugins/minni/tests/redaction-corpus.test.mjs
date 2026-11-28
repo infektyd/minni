@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { redactPaths, redactSecrets, redactText, redactValue } from "../dist/redaction.js";
+import { safeError } from "../dist/afm.js";
+import { buildAfmChatPayload } from "../dist/task.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CORPUS_PATH = path.resolve(__dirname, "../../../tests/fixtures/redaction_corpus.json");
@@ -70,4 +72,36 @@ test("redactPaths, redactSecrets, and redactValue custom placeholders", () => {
   );
   assert.equal(v.changed, true);
   assert.deepEqual(v.value, { a: ["password=[REDACTED]", "[local-path]"], n: 42 });
+});
+
+test("safeError and buildAfmChatPayload delegate to canonical redaction", () => {
+  const ghp = expand("{{GHP_TOKEN}}");
+  const akia = expand("{{AWS_KEY}}");
+  const err = safeError(
+    `failed with ${ghp} and ${akia} at D:/data/minni/providers.json and model.fmadapter and vault.db`,
+  );
+  assert.ok(err);
+  assert.ok(!err.includes(ghp));
+  assert.ok(!err.includes(akia));
+  assert.ok(!err.includes("D:/data/minni/providers.json"));
+  assert.ok(!err.includes("model.fmadapter"));
+  assert.ok(!err.includes("vault.db"));
+  assert.ok(err.includes("[local-path]"));
+  assert.ok(err.includes("[adapter]"));
+  assert.ok(err.includes("[local-artifact]"));
+
+  const payload = buildAfmChatPayload({
+    provider: {
+      provider: "native",
+      backend: `/Users/someuser/helper ${ghp}`,
+      availability: `D:/data/minni/x.json ${akia}`,
+    },
+    relevantSources: [],
+  });
+  const serialized = JSON.stringify(payload);
+  assert.ok(!serialized.includes(ghp));
+  assert.ok(!serialized.includes(akia));
+  assert.ok(!serialized.includes("/Users/someuser"));
+  assert.ok(!serialized.includes("D:/data/minni/x.json"));
+  assert.ok(serialized.includes("[local-path]"));
 });

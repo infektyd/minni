@@ -74,3 +74,32 @@ def test_redact_paths_custom_placeholder_and_value_recursion():
     )
     assert nchanged is True
     assert nested == {"a": ["password=[REDACTED]", "[local-path]"], "n": 42}
+
+
+def test_safe_status_error_and_judge_delegate_without_leaking_secrets():
+    from minni.afm_passes.judge import evaluate_deterministic_shield
+    from minni.afm_provider import _safe_status_error
+
+    ghp = _expand("{{GHP_TOKEN}}")
+    akia = _expand("{{AWS_KEY}}")
+    slack = _expand("{{SLACK_TOKEN}}")
+    glpat = "gl" + "pat-" + "TESTTOKEN0123456789"
+
+    err_out = _safe_status_error(
+        f"upstream failed: {ghp} {akia} at /Users/someuser/work/a.db and custom.fmadapter"
+    )
+    assert err_out is not None
+    assert ghp not in err_out
+    assert akia not in err_out
+    assert "/Users/someuser" not in err_out
+    assert "custom.fmadapter" not in err_out
+    assert "[adapter]" in err_out
+    assert "[local-path]" in err_out
+
+    for secret_val in (ghp, akia, slack, glpat):
+        verdict = evaluate_deterministic_shield(f"captured token {secret_val} in prompt")
+        assert verdict is not None
+        assert verdict.decision == "redact"
+        assert secret_val not in verdict.reason
+        assert secret_val[:10] not in verdict.reason
+        assert verdict.reason.startswith("secret pattern matched")

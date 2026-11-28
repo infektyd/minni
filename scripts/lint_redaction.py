@@ -2,7 +2,8 @@
 """Fast AST/source lint enforcing a single redaction engine across Minni.
 
 Fails if any file outside the canonical redaction modules defines a regex-based
-secret or path redaction function:
+secret or home-path redaction call (regardless of function name or arrow-function
+syntax):
   - src/minni/redaction.py (canonical Python engine)
   - src/minni/minnid_runtime/redaction.py (re-export shim)
   - plugins/minni/src/redaction.ts (canonical TypeScript engine)
@@ -34,6 +35,23 @@ ALLOWED_NON_REGEX_HELPERS = {
 }
 
 _PY_REGEX_CALL_RE = re.compile(r"\bre\.sub\b|\._?[A-Z0-9_]+_RE\.sub\b|\b_?[A-Z0-9_]+\.sub\(")
+
+# Secret / home-path regex markers that must never appear in hand-rolled
+# re.sub / .replace calls outside CANONICAL_FILES.
+_SECRET_OR_PATH_MARKER_RE = re.compile(
+    r"(?:"
+    r"\\?/Users\\?/|\\?/Volumes\\?/|\\?/home\\?/|\\?/private\\?/|"
+    r"\\?/(?:Users|Volumes|private|home)\b|"
+    r"\(\?:Users\|Volumes|"
+    r"\.fmadapter|"
+    r"proxy-authorization|x-api-key|api\[-_\]\?key|api_key|api-key|apikey|"
+    r"access\[-_\]\?token|secret\[-_\]\?key|private\[ _-\]\?key|"
+    r"PRIVATE\s*KEY|bearer\\s\+|"
+    r"\\bsk-|\\bgh\[|\\bgh\[p\]_|\\bgh" + r"p_|\\bgithub" + r"_pat_|\\bAKIA|\\bxox\[|\\bgl" + r"pat-"
+    r")",
+    re.IGNORECASE,
+)
+
 _TS_FUNC_DECL_RE = re.compile(
     r"^\s*(?:export\s+)?(?:async\s+)?function\s+(\w*redact\w*)\s*\(",
     re.IGNORECASE,
@@ -42,6 +60,21 @@ _TS_REGEX_REDACT_RE = re.compile(
     r"\.replace\(\s*/(?:.*?(?:Users|Volumes|private|home|fmadapter|api|password|secret|token|bearer|PRIVATE KEY|sk-|gh\[|AKIA|xox))|new\s+RegExp\(",
     re.IGNORECASE,
 )
+_TS_INLINE_REPLACE_RE = re.compile(r"\.replace\(\s*/([^/\n]+)/[gimsuy]*\s*,")
+
+
+def _py_str_const(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _is_re_sub_call(node: ast.Call) -> bool:
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr == "sub":
+        if isinstance(func.value, ast.Name) and func.value.id == "re":
+            return True
+    return False
 
 
 def check_python_file(path: Path, rel: str) -> list[str]:
@@ -54,19 +87,28 @@ def check_python_file(path: Path, rel: str) -> list[str]:
         return [f"{rel}:{exc.lineno}: syntax error while linting redaction: {exc.msg}"]
     lines = text.splitlines()
     violations: list[str] = []
+    seen_lines: set[int] = set()
+
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if "redact" not in node.name.lower():
-                continue
-            if (rel, node.name) in ALLOWED_NON_REGEX_HELPERS:
-                continue
-            end_lineno = getattr(node, "end_lineno", node.lineno)
-            body_src = "\n".join(lines[node.lineno - 1 : end_lineno])
-            if _PY_REGEX_CALL_RE.search(body_src):
-                violations.append(
-                    f"{rel}:{node.lineno}: duplicate regex-based redactor `{node.name}` "
-                    f"(delegate to minni.redaction instead)"
-                )
+            if "redact" in node.name.lower() and (rel, node.name) not in ALLOWED_NON_REGEX_HELPERS:
+                end_lineno = getattr(node, "end_lineno", node.lineno)
+                body_src = "\n".join(lines[node.lineno - 1 : end_lineno])
+                if _PY_REGEX_CALL_RE.search(body_src):
+                    violations.append(
+                        f"{rel}:{node.lineno}: duplicate regex-based redactor `{node.name}` "
+                        f"(delegate to minni.redaction instead)"
+                    )
+                    seen_lines.add(node.lineno)
+        elif isinstance(node, ast.Call) and _is_re_sub_call(node) and node.args:
+            pattern_str = _py_str_const(node.args[0])
+            if pattern_str and _SECRET_OR_PATH_MARKER_RE.search(pattern_str):
+                if node.lineno not in seen_lines:
+                    violations.append(
+                        f"{rel}:{node.lineno}: hand-rolled secret/path re.sub "
+                        f"(delegate to minni.redaction instead)"
+                    )
+                    seen_lines.add(node.lineno)
     return violations
 
 
@@ -75,6 +117,7 @@ def check_ts_file(path: Path, rel: str) -> list[str]:
         return []
     lines = path.read_text(encoding="utf-8").splitlines()
     violations: list[str] = []
+    seen_lines: set[int] = set()
     i = 0
     while i < len(lines):
         m = _TS_FUNC_DECL_RE.match(lines[i])
@@ -83,7 +126,6 @@ def check_ts_file(path: Path, rel: str) -> list[str]:
             continue
         func_name = m.group(1)
         start_line = i + 1
-        # Scan balanced braces for the function body.
         depth = 0
         seen_brace = False
         body_lines: list[str] = []
@@ -106,7 +148,24 @@ def check_ts_file(path: Path, rel: str) -> list[str]:
                 f"{rel}:{start_line}: duplicate regex-based redactor `{func_name}` "
                 f"(delegate to plugins/minni/src/redaction.ts instead)"
             )
+            seen_lines.add(start_line)
         i = j
+
+    # Also scan every .replace(/.../, ...) call across the file so non-`redact*`
+    # functions (e.g. safeError) and arrow functions (e.g. const redactLocal = ...)
+    # cannot re-introduce hand-rolled secret/home-path regexes.
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("//") or stripped.startswith("*"):
+            continue
+        for rm in _TS_INLINE_REPLACE_RE.finditer(line):
+            pat = rm.group(1)
+            if _SECRET_OR_PATH_MARKER_RE.search(pat) and lineno not in seen_lines:
+                violations.append(
+                    f"{rel}:{lineno}: hand-rolled secret/path .replace() "
+                    f"(delegate to plugins/minni/src/redaction.ts instead)"
+                )
+                seen_lines.add(lineno)
     return violations
 
 

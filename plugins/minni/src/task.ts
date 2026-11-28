@@ -1006,10 +1006,7 @@ export function buildAfmChatPayload(payload: Record<string, unknown>): Record<st
   const budget = resolveBudget(profile, typeof payload.budgetTokens === "number" ? payload.budgetTokens : undefined);
   const purpose = payload.purpose === "outcome" ? "outcome" : "task";
   const redactLocal = (value: unknown, maxLength: number): string =>
-    String(value ?? "")
-      .replace(/\/Users\/[^\s"',)]+/g, "[local-path]")
-      .replace(/\/Volumes\/[^\s"',)]+/g, "[local-path]")
-      .slice(0, maxLength);
+    redactText(String(value ?? ""), { pathPlaceholder: "[local-path]" }).text.slice(0, maxLength);
   const provider = payload.provider && typeof payload.provider === "object" ? (payload.provider as Record<string, unknown>) : undefined;
   const providerName = provider?.provider ?? provider?.mode;
   const providerLine = provider

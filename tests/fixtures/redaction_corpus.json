@@ -156,6 +156,13 @@
       "must_not_contain": ["C:\\Users\\someuser"]
     },
     {
+      "id": "windows-drive-path",
+      "input": "config not found: D:/data/minni/providers.json",
+      "expect_changed": true,
+      "must_contain": ["[REDACTED_PATH]"],
+      "must_not_contain": ["D:/data/minni/providers.json"]
+    },
+    {
       "id": "fmadapter-filename",
       "input": "loaded custom_v2.fmadapter successfully",
       "expect_changed": true,

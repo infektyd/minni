@@ -1,0 +1,13 @@
+# Shrinking baseline of bare os.kill(pid, 0) / process.kill(pid, 0) sites.
+# Format: <repo-relative-path>:<count>
+# Do not increase counts; migrate callers to shared start-marker liveness helpers.
+plugins/minni/src/config.ts:1
+plugins/minni/src/file-lock.ts:1
+plugins/minni/src/plan.ts:1
+plugins/minni/src/thread-write-queue.ts:1
+src/minni/file_lock.py:1
+src/minni/minni_cli.py:3
+src/minni/thread_relay.py:1
+src/minni/today_digest.py:1
+src/minni/wire/cutover.py:1
+src/minni/wire/gc.py:1

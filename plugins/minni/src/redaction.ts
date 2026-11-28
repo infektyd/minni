@@ -4,8 +4,11 @@ export interface RedactOptions {
   pathPlaceholder?: string;
   secretPlaceholder?: string;
   adapterPlaceholder?: string;
+  shortSkPlaceholder?: string;
   includeHomeDir?: boolean;
   includeLegacySocket?: boolean;
+  includeTmp?: boolean;
+  includeExtraSystemPaths?: boolean;
 }
 
 export interface RedactTextResult {
@@ -27,7 +30,7 @@ const TYPE_KEYWORD_GUARD =
   "(?!(?:string|number|boolean|null|undefined|unknown|any|void|never|object|int|str|bool|float|bytes|None)\\b)";
 
 const UNQUOTED_PRIMARY_RE = new RegExp(
-  `\\b(api[_-]?key|password|secret|credential|private[_ -]?key)\\b\\s*[:=]\\s*${TYPE_KEYWORD_GUARD}([^\\s,;<>\\"']+)`,
+  `\\b(x-api-key|api[_-]?key|apikey|password|secret(?:[_-]?key)?|credential|private[_ -]?key)\\b\\s*[:=]\\s*${TYPE_KEYWORD_GUARD}([^\\s,;<>\\"']+)`,
   "gi",
 );
 
@@ -37,21 +40,26 @@ const UNQUOTED_TOKEN_RE = new RegExp(
 );
 
 const JSON_PRIMARY_RE =
-  /("?)(api[_-]?key|password|secret|credential|private[_ -]?key)\1\s*:\s*"([^"]+)"/gi;
+  /("?)(x-api-key|api[_-]?key|apikey|password|secret(?:[_-]?key)?|credential|private[_ -]?key)\1\s*:\s*"([^"]+)"/gi;
 
 const JSON_TOKEN_RE =
   /("?)(bearer|access[_-]?token|refresh[_-]?token|token)\1\s*:\s*"([^"]+)"/gi;
 
 const AUTH_HEADER_RE = new RegExp(
-  `\\b(authorization)\\b\\s*[:=]\\s*(?:(?:bearer|basic|token)\\s+)?${TYPE_KEYWORD_GUARD}([^\\s,;<>\\"']+)`,
+  `\\b(authorization|proxy-authorization)\\b\\s*[:=]\\s*(?:(?:bearer|basic|token)\\s+)?${TYPE_KEYWORD_GUARD}([^\\s,;<>\\"']+)`,
   "gi",
 );
+
+const JSON_AUTH_HEADER_RE =
+  /("?)(authorization|proxy-authorization)\1\s*:\s*"(?:(?:bearer|basic|token)\s+)?([^"]+)"/gi;
 
 const STANDALONE_BEARER_RE =
   /\b(bearer)\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])([A-Za-z0-9._~+/=-]{6,})/gi;
 
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi;
+
+const SHORT_SK_RE = /\bsk-[A-Za-z0-9_-]{8,}\b/g;
 
 const BARE_TOKEN_PATTERNS: ReadonlyArray<RegExp> = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
@@ -60,10 +68,14 @@ const BARE_TOKEN_PATTERNS: ReadonlyArray<RegExp> = [
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
   /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\bgl[p]at-[A-Za-z0-9_-]{10,}\b/g,
 ];
 
 const LOCAL_PATH_RE =
-  /(?<![A-Za-z0-9_])(?:\/[U]sers\/[^ \n\r\t"'<>),]+|\/Volumes\/[^ \n\r\t"'<>),]+|\/private\/[^ \n\r\t"'<>),]+|\/[h]ome\/[^ \n\r\t"'<>),]+|\/var\/folders\/[^ \n\r\t"'<>),]+|[A-Za-z]:[\\/][U]sers[\\/][^ \n\r\t"'<>),]+)/g;
+  /(?<![A-Za-z0-9_])(?:\/[U]sers\/[^ \n\r\t"'<>),]+|\/Volumes\/[^ \n\r\t"'<>),]+|\/private\/[^ \n\r\t"'<>),]+|\/[h]ome\/[^ \n\r\t"'<>),]+|\/var\/folders\/[^ \n\r\t"'<>),]+|\b[A-Za-z]:[\\/][^ \n\r\t"'<>),;]+)/g;
+
+const TMP_PATH_RE = /(?<![A-Za-z0-9_])\/tmp\/[^ \n\r\t"'<>),]+/g;
+const EXTRA_SYSTEM_PATH_RE = /(?<![A-Za-z0-9_])(?:\/var\/[^ \n\r\t"'<>),]+|\/Library\/[^ \n\r\t"'<>),]+)/g;
 
 const ADAPTER_PATH_RE = /[^\s"'<>),]+\.fmadapter\b/g;
 const LEGACY_SOCKET_RE = /\/tmp\/sov(?:ereign|rd)\.sock\b/g;
@@ -82,7 +94,7 @@ function applyReplace(
 
 export function redactSecrets(
   text: string,
-  options: Pick<RedactOptions, "secretPlaceholder"> = {},
+  options: Pick<RedactOptions, "secretPlaceholder" | "shortSkPlaceholder"> = {},
 ): RedactTextResult {
   const placeholder = options.secretPlaceholder ?? DEFAULT_SECRET_PLACEHOLDER;
   let current = text;
@@ -97,6 +109,7 @@ export function redactSecrets(
     [JSON_PRIMARY_RE, jsonSub],
     [JSON_TOKEN_RE, jsonSub],
     [AUTH_HEADER_RE, kvSub],
+    [JSON_AUTH_HEADER_RE, jsonSub],
     [PEM_PRIVATE_KEY_RE, placeholder],
   ] as const) {
     const res = applyReplace(current, pattern, replacer);
@@ -112,6 +125,12 @@ export function redactSecrets(
   current = bearerRes.text;
   changed = changed || bearerRes.changed;
 
+  if (options.shortSkPlaceholder !== undefined) {
+    const skRes = applyReplace(current, SHORT_SK_RE, options.shortSkPlaceholder);
+    current = skRes.text;
+    changed = changed || skRes.changed;
+  }
+
   for (const pattern of BARE_TOKEN_PATTERNS) {
     const res = applyReplace(current, pattern, placeholder);
     current = res.text;
@@ -125,7 +144,12 @@ export function redactPaths(
   text: string,
   options: Pick<
     RedactOptions,
-    "pathPlaceholder" | "adapterPlaceholder" | "includeHomeDir" | "includeLegacySocket"
+    | "pathPlaceholder"
+    | "adapterPlaceholder"
+    | "includeHomeDir"
+    | "includeLegacySocket"
+    | "includeTmp"
+    | "includeExtraSystemPaths"
   > = {},
 ): RedactTextResult {
   const pathPlaceholder = options.pathPlaceholder ?? DEFAULT_PATH_PLACEHOLDER;
@@ -136,6 +160,18 @@ export function redactPaths(
   const localRes = applyReplace(current, LOCAL_PATH_RE, pathPlaceholder);
   current = localRes.text;
   changed = changed || localRes.changed;
+
+  if (options.includeExtraSystemPaths) {
+    const extraRes = applyReplace(current, EXTRA_SYSTEM_PATH_RE, pathPlaceholder);
+    current = extraRes.text;
+    changed = changed || extraRes.changed;
+  }
+
+  if (options.includeTmp) {
+    const tmpRes = applyReplace(current, TMP_PATH_RE, pathPlaceholder);
+    current = tmpRes.text;
+    changed = changed || tmpRes.changed;
+  }
 
   if (options.includeHomeDir) {
     const home = os.homedir();

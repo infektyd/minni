@@ -22,7 +22,7 @@ _TYPE_KEYWORD_GUARD = (
 # and PEM private-key blocks.
 SECRET_PATTERNS = [
     re.compile(
-        r"(?i)\b(api[_-]?key|password|secret|credential|private[_ -]?key)\b\s*[:=]\s*"
+        r"(?i)\b(x-api-key|api[_-]?key|apikey|password|secret(?:[_-]?key)?|credential|private[_ -]?key)\b\s*[:=]\s*"
         + _TYPE_KEYWORD_GUARD
         + r"([^\s,;<>\"']+)"
     ),
@@ -33,16 +33,19 @@ SECRET_PATTERNS = [
     ),
     # JSON-quoted forms: "api_key": "value" / "password": "..."
     re.compile(
-        r'(?i)("?)(api[_-]?key|password|secret|credential|private[_ -]?key)\1\s*:\s*"([^"]+)"'
+        r'(?i)("?)(x-api-key|api[_-]?key|apikey|password|secret(?:[_-]?key)?|credential|private[_ -]?key)\1\s*:\s*"([^"]+)"'
     ),
     re.compile(
         r'(?i)("?)(bearer|access[_-]?token|refresh[_-]?token|token)\1\s*:\s*"([^"]+)"'
     ),
     # Authorization header: Authorization: Bearer <tok> / Basic <tok> / <tok>
     re.compile(
-        r"(?i)\b(authorization)\b\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?"
+        r"(?i)\b(authorization|proxy-authorization)\b\s*[:=]\s*(?:(?:bearer|basic|token)\s+)?"
         + _TYPE_KEYWORD_GUARD
         + r"([^\s,;<>\"']+)"
+    ),
+    re.compile(
+        r'(?i)("?)(authorization|proxy-authorization)\1\s*:\s*"(?:(?:bearer|basic|token)\s+)?([^"]+)"'
     ),
     re.compile(
         r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
@@ -70,13 +73,15 @@ BARE_TOKEN_PATTERNS = [
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
     # Google API keys
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+    # GitLab personal access tokens
+    re.compile(r"\bgl[p]at-[A-Za-z0-9_-]{10,}\b"),
 ]
 
-# macOS layouts + Linux/Docker home + /var/folders + Windows user paths (not bare /tmp).
+# macOS layouts + Linux/Docker home + /var/folders + Windows drive paths (not bare /tmp).
 LOCAL_PATH_PATTERN = re.compile(
     r"(?<!\w)(?:/[U]sers/[^ \n\r\t\"'<>),]+|/Volumes/[^ \n\r\t\"'<>),]+|"
     r"/private/[^ \n\r\t\"'<>),]+|/[h]ome/[^ \n\r\t\"'<>),]+|"
-    r"/var/folders/[^ \n\r\t\"'<>),]+|[A-Za-z]:[\\/][U]sers[\\/][^ \n\r\t\"'<>),]+)"
+    r"/var/folders/[^ \n\r\t\"'<>),]+|\b[A-Za-z]:[\\/][^ \n\r\t\"'<>),;]+)"
 )
 
 ADAPTER_PATH_PATTERN = re.compile(r"[^\s\"'<>),]+\.fmadapter\b")
@@ -234,13 +239,24 @@ def redact_text(
     path_placeholder: str = "[REDACTED_PATH]",
     secret_placeholder: str = "[REDACTED]",
     adapter_placeholder: str | None = None,
+    short_sk_placeholder: str | None = None,
+    compact_key_placeholder: str | None = None,
+    include_tmp: bool = False,
+    include_extra_system_paths: bool = False,
 ) -> tuple[str, bool]:
     """Scrub both secrets and local filesystem paths from ``text``."""
-    redacted, secret_changed = redact_secrets(text, secret_placeholder=secret_placeholder)
+    redacted, secret_changed = redact_secrets(
+        text,
+        secret_placeholder=secret_placeholder,
+        short_sk_placeholder=short_sk_placeholder,
+        compact_key_placeholder=compact_key_placeholder,
+    )
     redacted, path_changed = redact_paths(
         redacted,
         path_placeholder=path_placeholder,
         adapter_placeholder=adapter_placeholder,
+        include_tmp=include_tmp,
+        include_extra_system_paths=include_extra_system_paths,
     )
     return redacted, secret_changed or path_changed
 
