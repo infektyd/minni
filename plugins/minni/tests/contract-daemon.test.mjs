@@ -227,6 +227,7 @@ test("contract-daemon: real offline minnid JSON-RPC round-trip over Unix socket"
   const recallRes = await recallMemory({
     query: `${sentinelToken} calibration factor`,
     agentId: "claude-code",
+    vaultPath: isoVault,
     workspaceId: "ws-contract",
     limit: 5,
     socketPath: sockPath,

@@ -269,6 +269,21 @@ def test_run_gate_full_stamps_full_tier_receipt(temp_git_repo: Path) -> None:
     assert "**Rootside receipt (full)**: full verification gate" in dry.stdout
 
 
+def test_real_makefile_gate_full_ignores_engine_pytest_env() -> None:
+    """ENGINE_PYTEST env var must not narrow `make gate-full` (would forge a tier=full receipt)."""
+    env = os.environ.copy()
+    env["ENGINE_PYTEST"] = "tests/test_obs.py -q"
+    res = subprocess.run(
+        ["make", "-C", str(REPO_ROOT), "-n", "gate-full"],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "tests/test_obs.py" not in res.stdout
+    assert "-m pytest tests -q" in res.stdout
+
+
 def test_dry_run_pr_body_states_the_real_receipt_scope(temp_git_repo: Path) -> None:
     """The promotion PR body must say which gate tier ran and its scope, not 'Verified clean'."""
     assert _stamp(temp_git_repo).returncode == 0

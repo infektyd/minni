@@ -196,10 +196,13 @@ gate-fast: lint typecheck build
 	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(GATE_PYTEST)
 
 # The full gate body. Run it via `make check-full`; on its own it never stamps.
+# Plain `=` (not `?=`) so an inherited ENGINE_PYTEST env var cannot narrow
+# `make check-full` into stamping a `full` receipt over a subset.
+GATE_FULL_PYTEST = tests -q
 gate-full: lint typecheck build
 	@bash scripts/check-public-content.sh
 	cd $(PLUGIN_DIR) && npm test
-	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(ENGINE_PYTEST)
+	PYTHONPATH=src:$$PYTHONPATH $(VENV_PY) -m pytest $(GATE_FULL_PYTEST)
 
 # One-line scope of the fast gate, quoted in promotion PR bodies.
 gate-fast-scope:
