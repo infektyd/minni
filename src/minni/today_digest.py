@@ -455,7 +455,58 @@ def _agent_label_for_vault(vault_dir: Path) -> str:
     return _term_safe(name or "agent")
 
 
+def _uninstalled_agents_for_digest(home: Path) -> set[str]:
+    """Read uninstalled agent slugs via stdlib only so background digests skip retired vaults."""
+    pdir = home / "principals"
+    if not pdir.is_dir():
+        return set()
+    retired: set[str] = set()
+    aliases = {
+        "claudecode": "claude-code",
+        "claude-code": "claudecode",
+        "gemini": "agy",
+        "agy": "gemini",
+        "antigravity": "gemini",
+        "grok": "grok-build",
+        "grok-build": "grok",
+        "kilo": "kilocode",
+        "kilocode": "kilo",
+    }
+
+    def _add(aid: str) -> None:
+        norm = str(aid or "").strip().lower()
+        if not norm:
+            return
+        retired.add(norm)
+        if norm in aliases:
+            retired.add(aliases[norm])
+
+    for name in ("local.json", "default.json", "operator.json", "main.json", ".uninstalled"):
+        p = pdir / name
+        if not p.is_file() or p.is_symlink():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            for item in data.get("uninstalled_agent_ids") or []:
+                _add(str(item))
+    for p in sorted(pdir.glob("*.json")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and data.get("status") == "uninstalled":
+            _add(str(data.get("agent_id") or data.get("id") or p.stem))
+            _add(p.stem)
+    return retired
+
+
 def _discover_vault_dirs(home: Path) -> list[Path]:
+    retired = _uninstalled_agents_for_digest(home)
     vaults: list[Path] = []
     seen: set[Path] = set()
     try:
@@ -468,6 +519,9 @@ def _discover_vault_dirs(home: Path) -> list[Path]:
         if not child.name.endswith("-vault"):
             continue
         if _HEX_VAULT_RE.fullmatch(child.name):
+            continue
+        slug = child.name[: -len("-vault")].lower()
+        if slug in retired:
             continue
         try:
             real = child.resolve()

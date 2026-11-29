@@ -217,6 +217,15 @@ minni wire all --from-repo .                 # codex, claude-code, kilocode, gro
 make sync-root                               # preferred full operator path
 ```
 
+**Uninstalled agents (`minni uninstall <target>`):** Uninstalled hosts are
+marked `"status": "uninstalled"` in `~/.minni/plugin/wired.json` and retired in
+`~/.minni/principals/`. Bulk sync (`minni wire all`,
+`propagate.py update-plugin --platform all`, `make sync-root`) skips them even
+when host binaries or directories remain on disk, so propagation never burns
+work on unused agents. Reinstall explicitly with `minni wire <platform>` (or
+`propagate.py update-plugin --platform <antigravity|cursor>` for propagate-owned
+hosts).
+
 ### Rebranding / reinstalling a Claude Code plugin identity
 
 > **Historical.** This runbook drives the native `claude plugin` CLI, which

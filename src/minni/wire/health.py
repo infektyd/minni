@@ -615,6 +615,10 @@ def audit_host_propagation_health(
     def _mcp_surface_expected_on_home(host_id: str, spath: Path) -> bool:
         if not current_valid:
             return False
+        from minni.wire.wired import is_host_uninstalled
+
+        if is_host_uninstalled(host_id, wired_doc, home=resolved_home):
+            return False
         if spath.name == ".claude.json":
             return (resolved_home / ".claude").is_dir()
         if spath.name == "kilo.json":
@@ -686,7 +690,11 @@ def audit_host_propagation_health(
 
     base_semver = current_version.split("+", 1)[0] if current_version else ""
     drifted_surfaces: list[dict[str, Any]] = []
+    from minni.wire.wired import is_host_uninstalled
+
     for host_id, hspec in HOST_SURFACE_CATALOG.items():
+        if is_host_uninstalled(host_id, wired_doc, home=resolved_home):
+            continue
         for surf in hspec.get("surfaces", []):
             if not isinstance(surf, dict):
                 continue

@@ -11,7 +11,109 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from minni.wire.manifest import utc_now_iso
-from minni.wire.paths import plugin_base
+from minni.wire.paths import plugin_base, user_home
+
+
+HOST_ID_TO_AGENT_ID: dict[str, str] = {
+    "claude-code": "claude-code",
+    "claude-desktop": "claude-code",
+    "codex": "codex",
+    "grok-build": "grok-build",
+    "antigravity": "gemini",
+    "cursor": "cursor",
+    "kilocode": "kilocode",
+    "devin": "devin",
+    "muse": "muse",
+}
+
+HOST_ID_TO_PLATFORM: dict[str, str] = {
+    "claude-code": "claude-code",
+    "claude-desktop": "claude-desktop",
+    "codex": "codex",
+    "grok-build": "grok",
+    "antigravity": "gemini",
+    "cursor": "cursor",
+    "kilocode": "kilo",
+    "devin": "devin",
+    "muse": "muse",
+}
+
+_HOST_TARGET_ALIASES: dict[str, str] = {
+    "claude": "claude-code",
+    "claudecode": "claude-code",
+    "claude-code": "claude-code",
+    "claude_code": "claude-code",
+    "claude-desktop": "claude-desktop",
+    "claude_desktop": "claude-desktop",
+    "desktop": "claude-desktop",
+    "codex": "codex",
+    "grok": "grok-build",
+    "grok-build": "grok-build",
+    "grok_build": "grok-build",
+    "grokbuild": "grok-build",
+    "gemini": "antigravity",
+    "agy": "antigravity",
+    "antigravity": "antigravity",
+    "cursor": "cursor",
+    "kilo": "kilocode",
+    "kilocode": "kilocode",
+    "devin": "devin",
+    "muse": "muse",
+}
+
+_HOST_WIRE_PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {
+    "claude-code": ("claude-code", "claude", "claudecode"),
+    "claude-desktop": ("claude-desktop", "claude_desktop"),
+    "codex": ("codex",),
+    "grok-build": ("grok", "grok-build"),
+    "antigravity": ("gemini", "agy", "antigravity"),
+    "cursor": ("cursor",),
+    "kilocode": ("kilo", "kilocode"),
+    "devin": ("devin",),
+    "muse": ("muse",),
+}
+
+
+def normalize_host_target(target: str) -> dict[str, str | None]:
+    """Resolve any host/platform/agent alias into catalog host_id, platform, and agent_id."""
+    raw = str(target or "").strip().lower()
+    host_id = _HOST_TARGET_ALIASES.get(raw)
+    if host_id is not None:
+        return {
+            "target": raw,
+            "host_id": host_id,
+            "platform": HOST_ID_TO_PLATFORM.get(host_id, host_id),
+            "agent_id": HOST_ID_TO_AGENT_ID.get(host_id, host_id),
+        }
+    return {
+        "target": raw,
+        "host_id": None,
+        "platform": raw or None,
+        "agent_id": raw or None,
+    }
+
+
+def host_ids_for_agent(agent_id: str) -> list[str]:
+    """Return all catalog host IDs that share the given canonical agent_id."""
+    norm = str(agent_id or "").strip().lower()
+    if norm in _HOST_TARGET_ALIASES:
+        canonical_agent = HOST_ID_TO_AGENT_ID[_HOST_TARGET_ALIASES[norm]]
+    else:
+        canonical_agent = norm
+    return [
+        hid for hid, aid in HOST_ID_TO_AGENT_ID.items() if aid == canonical_agent
+    ]
+
+
+def wired_platforms_for_host(host_id: str) -> tuple[str, ...]:
+    """Return all `wires[].platform` names associated with a catalog host_id."""
+    norm = _HOST_TARGET_ALIASES.get(str(host_id or "").strip().lower(), str(host_id or "").strip().lower())
+    return _HOST_WIRE_PLATFORM_ALIASES.get(norm, (norm,) if norm else ())
+
+
+def _wired_paths(home: Path | None = None) -> tuple[Path, Path]:
+    base = (Path(home).expanduser() / ".minni" / "plugin") if home is not None else plugin_base()
+    return base / "wired.json", base / "wired.lock"
 
 
 @dataclass(frozen=True)
@@ -89,6 +191,7 @@ def upsert_wire(
         if not replaced:
             wires.append(entry)
         data["wires"] = wires
+        _clear_uninstalled_in_doc(data, record.platform)
         data["generation"] = int(data.get("generation", 0)) + 1
         return data, warning
 
@@ -118,6 +221,7 @@ def upsert_wire(
         if not replaced:
             wires.append(entry)
         data["wires"] = wires
+        _clear_uninstalled_in_doc(data, record.platform)
         data["generation"] = start_gen + 1
         pre_write = _load_wired(wired_json)
         warning = _detect_out_of_band(
@@ -185,8 +289,13 @@ def build_wired_v2(
     generation = int(prior.get("generation", 0)) + 1
     hosts = expand_host_surface_catalog(home=resolved_home, base_semver=base_semver)
 
-    # Preserve any previously recorded ui_scanner_gate or workspace_pinned_by_operator
+    # Preserve any previously recorded ui_scanner_gate, workspace_pinned_by_operator, or uninstall status
     prior_hosts = prior.get("hosts")
+    prior_uninstalled = (
+        dict(prior.get("uninstalled_hosts"))
+        if isinstance(prior.get("uninstalled_hosts"), dict)
+        else {}
+    )
     if isinstance(prior_hosts, dict):
         for host_id, prior_host in prior_hosts.items():
             if host_id in hosts and isinstance(prior_host, dict):
@@ -196,10 +305,23 @@ def build_wired_v2(
                     hosts[host_id]["workspace_pinned_by_operator"] = bool(
                         prior_host["workspace_pinned_by_operator"]
                     )
+                if prior_host.get("status") == "uninstalled":
+                    hosts[host_id]["status"] = "uninstalled"
+                    for extra_key in ("uninstalled_at", "uninstalled_level"):
+                        if extra_key in prior_host:
+                            hosts[host_id][extra_key] = prior_host[extra_key]
+    for host_id, meta in prior_uninstalled.items():
+        if host_id in hosts and isinstance(hosts[host_id], dict):
+            hosts[host_id]["status"] = "uninstalled"
+            if isinstance(meta, dict):
+                if "uninstalled_at" in meta:
+                    hosts[host_id]["uninstalled_at"] = meta["uninstalled_at"]
+                if "level" in meta:
+                    hosts[host_id]["uninstalled_level"] = meta["level"]
 
     active_root = str(base / active_version) if active_version else str(prior.get("active_root") or "")
     stable_root = str(base / "current")
-    return {
+    doc = {
         "schema_version": 2,
         "schema": 2,
         "generation": generation,
@@ -212,6 +334,9 @@ def build_wired_v2(
         "hosts": hosts,
         "wires": list(prior.get("wires", [])),
     }
+    if prior_uninstalled:
+        doc["uninstalled_hosts"] = prior_uninstalled
+    return doc
 
 
 def save_wired_v2(
@@ -351,6 +476,182 @@ def retire_platform(platform: str, *, dry_run: bool = False) -> tuple[dict, int]
             if Path(tmp_path).exists():
                 Path(tmp_path).unlink(missing_ok=True)
         return data, removed
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _clear_uninstalled_in_doc(data: dict, target: str) -> bool:
+    """Clear `"uninstalled"` state for any catalog host matching `target`. Return True if changed."""
+    norm = normalize_host_target(target)
+    host_id = norm.get("host_id")
+    if not host_id:
+        return False
+    changed = False
+    uninstalled_hosts = data.get("uninstalled_hosts")
+    if isinstance(uninstalled_hosts, dict) and host_id in uninstalled_hosts:
+        uninstalled_hosts.pop(host_id, None)
+        changed = True
+        if not uninstalled_hosts:
+            data.pop("uninstalled_hosts", None)
+    hosts = data.get("hosts")
+    if isinstance(hosts, dict) and isinstance(hosts.get(host_id), dict):
+        entry = hosts[host_id]
+        if entry.get("status") == "uninstalled":
+            entry["status"] = "wired"
+            changed = True
+        for extra_key in ("uninstalled_at", "uninstalled_level"):
+            if extra_key in entry:
+                entry.pop(extra_key, None)
+                changed = True
+    return changed
+
+
+def uninstalled_host_ids(
+    wired_data: dict | None = None,
+    *,
+    home: Path | None = None,
+) -> set[str]:
+    """Return all catalog host IDs marked `"uninstalled"` in wired.json."""
+    if wired_data is None:
+        wired_json, _ = _wired_paths(home)
+        wired_data = _load_wired(wired_json)
+    found: set[str] = set()
+    if not isinstance(wired_data, dict):
+        return found
+    uninstalled_map = wired_data.get("uninstalled_hosts")
+    if isinstance(uninstalled_map, dict):
+        for host_id, meta in uninstalled_map.items():
+            if not isinstance(meta, dict) or meta.get("status", "uninstalled") == "uninstalled":
+                norm = normalize_host_target(str(host_id))
+                found.add(str(norm.get("host_id") or host_id))
+    hosts = wired_data.get("hosts")
+    if isinstance(hosts, dict):
+        for host_id, entry in hosts.items():
+            if isinstance(entry, dict) and entry.get("status") == "uninstalled":
+                norm = normalize_host_target(str(host_id))
+                found.add(str(norm.get("host_id") or host_id))
+    return found
+
+
+def is_host_uninstalled(
+    target: str,
+    wired_data: dict | None = None,
+    *,
+    home: Path | None = None,
+) -> bool:
+    """Return True if the resolved catalog host for `target` is marked uninstalled."""
+    norm = normalize_host_target(target)
+    host_id = norm.get("host_id")
+    if not host_id:
+        return False
+    return host_id in uninstalled_host_ids(wired_data=wired_data, home=home)
+
+
+def mark_host_uninstalled(
+    target: str,
+    *,
+    level: int = 1,
+    home: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Mark `target` host as `"status": "uninstalled"` and prune its `wires` rows."""
+    norm = normalize_host_target(target)
+    host_id = norm.get("host_id")
+    if not host_id:
+        raise ValueError(f"unknown uninstall host target: {target!r}")
+    platforms = set(wired_platforms_for_host(host_id))
+    wired_json, wired_lock = _wired_paths(home)
+    now = utc_now_iso()
+
+    def _mutate(data: dict) -> dict:
+        wires = [
+            w for w in list(data.get("wires", []))
+            if not (isinstance(w, dict) and str(w.get("platform") or "").strip().lower() in platforms)
+        ]
+        data["wires"] = wires
+        uninstalled_map = dict(data.get("uninstalled_hosts") or {})
+        uninstalled_map[host_id] = {
+            "status": "uninstalled",
+            "level": int(level),
+            "uninstalled_at": now,
+            "agent_id": norm.get("agent_id") or host_id,
+        }
+        data["uninstalled_hosts"] = uninstalled_map
+        hosts = data.get("hosts")
+        if isinstance(hosts, dict):
+            entry = dict(hosts.get(host_id) or {})
+            entry["agent_id"] = norm.get("agent_id") or host_id
+            entry["status"] = "uninstalled"
+            entry["uninstalled_at"] = now
+            entry["uninstalled_level"] = int(level)
+            hosts[host_id] = entry
+        data["generation"] = int(data.get("generation", 0)) + 1
+        data["updated_at"] = now
+        return data
+
+    if dry_run:
+        return _mutate(_load_wired(wired_json))
+
+    wired_json.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(wired_lock), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        data = _mutate(_load_wired(wired_json))
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=wired_json.parent, prefix=".wired-", suffix=".json",
+        )
+        os.close(tmp_fd)
+        try:
+            Path(tmp_path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, wired_json)
+        finally:
+            if Path(tmp_path).exists():
+                Path(tmp_path).unlink(missing_ok=True)
+        return data
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def reinstate_host(
+    target: str,
+    *,
+    home: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Clear `"uninstalled"` state for `target` host during single-target install."""
+    wired_json, wired_lock = _wired_paths(home)
+    if dry_run:
+        data = _load_wired(wired_json)
+        if _clear_uninstalled_in_doc(data, target):
+            data["generation"] = int(data.get("generation", 0)) + 1
+            data["updated_at"] = utc_now_iso()
+        return data
+
+    if not wired_json.exists():
+        return _load_wired(wired_json)
+
+    wired_json.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(wired_lock), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        data = _load_wired(wired_json)
+        if not _clear_uninstalled_in_doc(data, target):
+            return data
+        data["generation"] = int(data.get("generation", 0)) + 1
+        data["updated_at"] = utc_now_iso()
+        tmp_fd, tmp_path = tempfile.mkstemp(
+            dir=wired_json.parent, prefix=".wired-", suffix=".json",
+        )
+        os.close(tmp_fd)
+        try:
+            Path(tmp_path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, wired_json)
+        finally:
+            if Path(tmp_path).exists():
+                Path(tmp_path).unlink(missing_ok=True)
+        return data
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)

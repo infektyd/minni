@@ -1835,6 +1835,10 @@ def update_one_plugin(platform: str, args: argparse.Namespace) -> dict[str, obje
     if canonical_platform(platform) == "cursor":
         cursor_hooks = update_cursor_hooks(install_root, existing_only=True) if existing_only else update_cursor_hooks(install_root)
 
+    reinstated = False
+    if not existing_only:
+        reinstated = _reinstate_after_single_propagate(canonical_platform(platform), agent, Path(args.socket).expanduser())
+
     base: dict[str, object] = {
         "platform": canonical_platform(platform),
         "agent": agent,
@@ -1844,6 +1848,8 @@ def update_one_plugin(platform: str, args: argparse.Namespace) -> dict[str, obje
         "vault_is_symlink": vault.is_symlink(),
         "config_kind": config_kind,
     }
+    if reinstated:
+        base["reinstated"] = True
     if config_kind == "antigravity":
         base["antigravity"] = antigravity_result
     if agy_hooks is not None:
@@ -1882,6 +1888,136 @@ ALL_SKIPS = {
         "the gemini-extension manifest)"
     ),
 }
+
+
+def _best_effort_cache_reload(socket_path: Path) -> bool:
+    if not socket_path.exists():
+        return False
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(str(socket_path))
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "cache_reload", "params": {}}) + "\n"
+        sock.sendall(payload.encode("utf-8"))
+        raw = sock.recv(4096)
+        sock.close()
+        first_line = raw.decode("utf-8", errors="replace").splitlines()[0].strip() if raw else ""
+        resp = json.loads(first_line) if first_line else None
+        return isinstance(resp, dict) and "result" in resp and "error" not in resp
+    except (OSError, ValueError):
+        return False
+
+
+def _reinstate_after_single_propagate(platform: str, agent: str, socket_path: Path) -> bool:
+    plat_norm = platform.strip().lower().replace("_", "-")
+    agent_norm = agent.strip().lower()
+    host_aliases = {
+        "grok": "grok-build",
+        "gemini": "antigravity",
+        "agy": "antigravity",
+        "kilo": "kilocode",
+        "claude": "claude-code",
+        "claudecode": "claude-code",
+    }
+    mapped_host = host_aliases.get(plat_norm, plat_norm)
+    target_keys = {plat_norm, mapped_host, agent_norm}
+    changed = False
+    try:
+        _repo_src = Path(__file__).resolve().parents[4] / "src"
+        if _repo_src.is_dir() and str(_repo_src) not in sys.path:
+            sys.path.insert(0, str(_repo_src))
+        from minni.principal import reinstate_agent_principal
+        from minni.wire.wired import reinstate_host
+
+        hres = reinstate_host(mapped_host)
+        changed = bool(hres.get("changed")) or changed
+        pres = reinstate_agent_principal(agent)
+        changed = bool(pres.get("changed")) or changed
+    except Exception:
+        # Standalone fallback when minni package is not on sys.path.
+        minni_home = Path(os.environ.get("MINNI_HOME") or (Path.home() / ".minni")).expanduser()
+        wired_path = minni_home / "plugin" / "wired.json"
+        if wired_path.is_file():
+            try:
+                wdoc = json.loads(wired_path.read_text(encoding="utf-8"))
+                if isinstance(wdoc, dict):
+                    wired_changed = False
+                    uninstalled = wdoc.get("uninstalled_hosts")
+                    if isinstance(uninstalled, list):
+                        kept = [
+                            h for h in uninstalled
+                            if not (isinstance(h, str) and h.strip().lower() in target_keys)
+                        ]
+                        if len(kept) != len(uninstalled):
+                            wdoc["uninstalled_hosts"] = kept
+                            wired_changed = True
+                    elif isinstance(uninstalled, dict):
+                        next_uninstalled = dict(uninstalled)
+                        for key in list(next_uninstalled.keys()):
+                            meta = next_uninstalled.get(key)
+                            meta_agent = (
+                                str(meta.get("agent_id") or "").strip().lower()
+                                if isinstance(meta, dict)
+                                else ""
+                            )
+                            if str(key).strip().lower() in target_keys or meta_agent in target_keys:
+                                next_uninstalled.pop(key, None)
+                                wired_changed = True
+                        if wired_changed:
+                            wdoc["uninstalled_hosts"] = next_uninstalled
+                    hosts = wdoc.get("hosts")
+                    if isinstance(hosts, dict):
+                        for key in list(hosts.keys()):
+                            entry = hosts.get(key)
+                            if not isinstance(entry, dict):
+                                continue
+                            ent_agent = str(entry.get("agent_id") or "").strip().lower()
+                            if (
+                                (str(key).strip().lower() in target_keys or ent_agent in target_keys)
+                                and entry.get("status") == "uninstalled"
+                            ):
+                                entry.pop("status", None)
+                                wired_changed = True
+                    if wired_changed:
+                        wired_path.write_text(json.dumps(wdoc, indent=2) + "\n", encoding="utf-8")
+                        changed = True
+            except Exception:
+                pass
+        marker = minni_home / "principals" / ".uninstalled"
+        if marker.is_file():
+            try:
+                raw_lines = marker.read_text(encoding="utf-8").splitlines()
+                kept_lines = [
+                    ln for ln in raw_lines
+                    if ln.strip() and ln.strip().lower() not in target_keys
+                ]
+                if len(kept_lines) != len([ln for ln in raw_lines if ln.strip()]):
+                    marker.write_text(("\n".join(kept_lines) + "\n") if kept_lines else "", encoding="utf-8")
+                    changed = True
+            except Exception:
+                pass
+        json_marker = minni_home / "principals" / ".uninstalled.json"
+        if json_marker.is_file():
+            try:
+                jdoc = json.loads(json_marker.read_text(encoding="utf-8"))
+                if isinstance(jdoc, dict) and isinstance(jdoc.get("uninstalled_agent_ids"), list):
+                    kept = [
+                        x for x in jdoc["uninstalled_agent_ids"]
+                        if str(x).strip().lower() not in target_keys
+                    ]
+                    if len(kept) != len(jdoc["uninstalled_agent_ids"]):
+                        if kept:
+                            json_marker.write_text(
+                                json.dumps({"uninstalled_agent_ids": kept}, indent=2) + "\n",
+                                encoding="utf-8",
+                            )
+                        else:
+                            json_marker.unlink(missing_ok=True)
+                        changed = True
+            except Exception:
+                pass
+    _best_effort_cache_reload(socket_path)
+    return changed
 
 
 def _subresult_problems(result: dict) -> tuple[list[str], list[str]]:

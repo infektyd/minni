@@ -57,11 +57,20 @@ def _active_wire_plugin_entries(home: Path) -> list[tuple[Path, str]]:
     wired_path = base / "wired.json"
     wired_parsed = False
     try:
+        from minni.wire.wired import is_host_uninstalled
+    except Exception:  # pragma: no cover
+        is_host_uninstalled = None  # type: ignore[assignment]
+    try:
         data = json.loads(wired_path.read_text(encoding="utf-8"))
         wired_parsed = True
         latest_by_platform: dict[str, tuple[str, Path]] = {}
         for entry in data.get("wires", []) or []:
             if not isinstance(entry, dict):
+                continue
+            if entry.get("status") == "uninstalled":
+                continue
+            platform_raw = str(entry.get("platform") or "")
+            if is_host_uninstalled is not None and platform_raw and is_host_uninstalled(platform_raw, data, home=home):
                 continue
             root_str = entry.get("install_root")
             if not root_str:

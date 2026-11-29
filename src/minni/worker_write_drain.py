@@ -159,9 +159,22 @@ def _known_vaults() -> list[Path]:
         for child in children:
             if child.is_dir() and _has_pending_q(child):
                 found.append(child)
+    try:
+        from minni.afm_passes.inbox_ingest import _VAULT_SLUG_TO_AGENT_ID
+        from minni.principal import uninstalled_agent_ids
+
+        retired = uninstalled_agent_ids(principals_dir=home / "principals")
+    except Exception:
+        _VAULT_SLUG_TO_AGENT_ID = {}
+        retired = set()
     unique: list[Path] = []
     seen: set[str] = set()
     for vault in found:
+        if vault.name.endswith("-vault"):
+            slug = vault.name[: -len("-vault")]
+            mapped = _VAULT_SLUG_TO_AGENT_ID.get(slug, slug)
+            if slug in retired or mapped in retired:
+                continue
         try:
             key = str(vault.resolve()) if vault.exists() else str(vault)
         except OSError:

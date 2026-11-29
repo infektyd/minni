@@ -98,16 +98,35 @@ def author_principals(
     minni_home: Path | str | None = None,
     principals_dir: Path | str | None = None,
     template_dir: Path = DEFAULT_TEMPLATE_DIR,
+    agent_ids: list[str] | tuple[str, ...] | None = None,
+    include_uninstalled: bool = False,
     apply: bool = False,
 ) -> list[dict[str, Any]]:
+    from minni.principal import uninstalled_agent_ids
+
     home = Path(minni_home).expanduser() if minni_home is not None else _default_minni_home()
     target_dir = (
         Path(principals_dir).expanduser()
         if principals_dir is not None
         else home / "principals"
     )
+    selected = list(agent_ids) if agent_ids is not None else list(AGENT_VAULT_DIRS.keys())
+    uninstalled = set() if include_uninstalled else uninstalled_agent_ids(principals_dir=target_dir)
     results: list[dict[str, Any]] = []
-    for agent_id in AGENT_VAULT_DIRS:
+    for agent_id in selected:
+        if agent_id not in AGENT_VAULT_DIRS:
+            raise ValueError(f"unknown agent template {agent_id!r}")
+        if not include_uninstalled and agent_id in uninstalled:
+            results.append(
+                {
+                    "agent_id": agent_id,
+                    "path": str(target_dir / f"{agent_id}.json"),
+                    "dry_run": not apply,
+                    "would_write": False,
+                    "skipped": "uninstalled",
+                }
+            )
+            continue
         content = render_principal(
             agent_id,
             minni_home=home,
@@ -135,12 +154,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--minni-home", default=None, help="Minni home; default $MINNI_HOME or ~/.minni")
     parser.add_argument("--principals-dir", default=None, help="target principals dir; default <minni-home>/principals")
     parser.add_argument("--template-dir", default=str(DEFAULT_TEMPLATE_DIR), help="principal templates dir")
+    parser.add_argument("--agent", action="append", dest="agents", default=None, help="specific agent template(s) to author")
+    parser.add_argument("--include-uninstalled", action="store_true", help="write even if the agent is currently marked uninstalled")
     args = parser.parse_args(argv)
 
     results = author_principals(
         minni_home=args.minni_home,
         principals_dir=args.principals_dir,
         template_dir=Path(args.template_dir),
+        agent_ids=args.agents,
+        include_uninstalled=args.include_uninstalled,
         apply=args.apply,
     )
     print(json.dumps({"dry_run": not args.apply, "principals": results}, indent=2))

@@ -108,11 +108,20 @@ def discover_agent_vaults(minni_home: str | Path | None = None) -> list[Path]:
     home = Path(minni_home or CANONICAL_SOVEREIGN_HOME).expanduser()
     if not home.is_dir():
         return []
-    return sorted(
-        path
-        for path in home.glob("*-vault")
-        if path.is_dir() and path.name != "vault"
-    )
+    from minni.principal import canonicalize_agent_id, is_agent_uninstalled
+    from minni.tools.author_principals import AGENT_VAULT_DIRS
+
+    vault_to_agent = {v: k for k, v in AGENT_VAULT_DIRS.items()}
+    principals_dir = home / "principals"
+    result: list[Path] = []
+    for path in sorted(home.glob("*-vault")):
+        if not path.is_dir() or path.name == "vault":
+            continue
+        candidate = vault_to_agent.get(path.name) or canonicalize_agent_id(path.name[:-6])
+        if is_agent_uninstalled(candidate, principals_dir=principals_dir):
+            continue
+        result.append(path)
+    return result
 
 
 def index_shared_vault(config: MinniConfig = None) -> Dict[str, Dict]:

@@ -21,7 +21,12 @@ import type { LearningQualityReport } from "./policy.js";
 // resolves fine under Node's ESM live-binding semantics; neither module
 // touches the other's binding at top-level/module-evaluation time.
 import { filterSafeVaultResults } from "./task.js";
-import { DEFAULT_AGENT_ID, DEFAULT_VAULT_PATH } from "./config.js";
+import {
+  agentIdForVaultDirName,
+  DEFAULT_AGENT_ID,
+  DEFAULT_VAULT_PATH,
+  isAgentUninstalled,
+} from "./config.js";
 import { durabilityOf, type DurabilityKind } from "./durability.js";
 import { READ_REGULAR_FLAGS, readRegularFileTextSync } from "./safe-fs.js";
 import { FileLockBusyError, withFileLock } from "./file-lock.js";
@@ -4558,13 +4563,7 @@ export async function resolveSafeVaultHandleNote(
   const vaultBase = path.basename(vaultPath);
   if (vaultBase === "vault" || vaultBase.endsWith("-vault")) {
     const parentDir = path.dirname(vaultPath);
-    const siblingNames = new Set<string>([
-      "claudecode-vault",
-      "vault",
-      "codex-vault",
-      "cursor-vault",
-      "gemini-vault",
-    ]);
+    const siblingNames = new Set<string>(["vault"]);
     try {
       for (const entry of fs.readdirSync(parentDir)) {
         if (entry === "vault" || entry.endsWith("-vault")) {
@@ -4575,6 +4574,12 @@ export async function resolveSafeVaultHandleNote(
       // Ignore unreadable parent directory.
     }
     for (const siblingName of siblingNames) {
+      if (siblingName !== "vault") {
+        const owner = agentIdForVaultDirName(siblingName);
+        if (owner && (isAgentUninstalled(owner, parentDir) || isAgentUninstalled(owner))) {
+          continue;
+        }
+      }
       const siblingPath = path.join(parentDir, siblingName);
       if (siblingPath === vaultPath) continue;
       try {

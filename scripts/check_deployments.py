@@ -316,8 +316,10 @@ def check_wire_launch_bindings(home: Path) -> tuple[list[str], list[str]]:
     from minni.wire.health import audit_host_propagation_health
     from minni.wire.platform import config_root_exists, platform_spec
     from minni.wire.verify import _readback_server_path
+    from minni.wire.wired import uninstalled_host_ids
 
     wired = home / ".minni/plugin/wired.json"
+    data: dict = {}
     entries: list = []
     schema_ver = 1
     if wired.exists():
@@ -481,6 +483,10 @@ def check_wire_launch_bindings(home: Path) -> tuple[list[str], list[str]]:
                 f"pid={srv.get('pid')} version={srv.get('version') or srv.get('loaded_version')}"
             )
 
+    for host_id in sorted(uninstalled_host_ids(wired_data=data, home=home)):
+        if host_id not in latest:
+            notes.append(f"{host_id}: host launch binding skipped (host uninstalled)")
+
     if not wired.exists() and not problems:
         return [], ["host launch bindings not checked: no wired.json records"]
     return problems, notes
@@ -596,10 +602,29 @@ def discover_active() -> tuple[list[Path], list[str]]:
     """
     home = _home()
     active, active_platforms = _active_wire_plugin_state(home)
+    try:
+        from minni.wire.wired import uninstalled_host_ids
+
+        uninstalled = uninstalled_host_ids(home=home)
+    except Exception:
+        uninstalled = set()
     kept: list[Path] = []
     notes: list[str] = []
     for dist in discover():
         label = str(dist.parent).replace(str(home), "~")
+        try:
+            rel_home = str(dist.resolve().relative_to(home.resolve()))
+        except (OSError, ValueError):
+            rel_home = str(dist)
+        if (
+            (rel_home.startswith(".cursor/") and "cursor" in uninstalled)
+            or (rel_home.startswith(".claude/plugins/cache/") and "claude-code" in uninstalled)
+            or (rel_home.startswith(".codex/plugins/cache/") and "codex" in uninstalled)
+            or (rel_home.startswith(".config/kilo/") and "kilocode" in uninstalled)
+            or (rel_home.startswith(".agents/plugins/") and {"antigravity", "grok-build"} <= uninstalled)
+        ):
+            notes.append(f"{label}: skipped (host uninstalled)")
+            continue
         # Versioned wire trees only when they are live active roots. Empty
         # active (post-retire wires:[]) must skip *all* historical dirs —
         # not re-judge them just because nothing else is live.

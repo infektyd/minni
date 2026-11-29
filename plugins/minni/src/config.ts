@@ -545,6 +545,19 @@ export function resolveMcpSessionIdentity(
               path.join(runtimeDir, activeSessionFilename(resolvedAgentId, candidatePid)),
             ];
             if (resolvedAgentId === "unknown-agent" && hop === 0) {
+              const vaultOwner = agentIdForVaultDirName(path.basename(resolvedVault));
+              const vaultOwnerHome = path.dirname(resolvedVault);
+              if (
+                vaultOwner &&
+                !isAgentUninstalled(vaultOwner, vaultOwnerHome) &&
+                !isAgentUninstalled(vaultOwner)
+              ) {
+                const ownerHint = path.join(
+                  runtimeDir,
+                  activeSessionFilename(vaultOwner, candidatePid),
+                );
+                if (!candidateHintPaths.includes(ownerHint)) candidateHintPaths.push(ownerHint);
+              }
               try {
                 const suffix = `-${candidatePid}.json`;
                 for (const entry of readdirSync(runtimeDir)) {
@@ -563,10 +576,19 @@ export function resolveMcpSessionIdentity(
                 const rawHint = readRegularFileTextSync(hintPath);
                 if (rawHint === undefined) continue;
                 const parsed = JSON.parse(rawHint) as Record<string, unknown>;
+                const parsedAgent =
+                  typeof parsed?.agent_id === "string" ? parsed.agent_id.trim() : "";
+                const vaultHome = path.dirname(resolvedVault);
+                if (
+                  parsedAgent &&
+                  (isAgentUninstalled(parsedAgent, vaultHome) || isAgentUninstalled(parsedAgent))
+                ) {
+                  continue;
+                }
                 const sameAgent =
-                  resolvedAgentId === "unknown-agent" ||
-                  typeof parsed?.agent_id !== "string" ||
-                  parsed.agent_id === resolvedAgentId;
+                  resolvedAgentId === "unknown-agent"
+                    ? Boolean(parsedAgent)
+                    : !parsedAgent || parsedAgent === resolvedAgentId;
                 const samePid =
                   typeof parsed?.host_pid !== "number" || parsed.host_pid === candidatePid;
                 const parsedMarker =
@@ -617,7 +639,10 @@ export function resolveMcpSessionIdentity(
           // for hosts on SINGLE_LIVE_SESSION_ALLOWLIST (today: Cursor). Every other
           // host falls straight through to Priority 4 (ppid_derived) so it never
           // borrows another live session's key.
-          if (SINGLE_LIVE_SESSION_ALLOWLIST.has(resolvedAgentId)) {
+          if (
+            SINGLE_LIVE_SESSION_ALLOWLIST.has(resolvedAgentId) &&
+            !isAgentUninstalled(resolvedAgentId)
+          ) {
             const prefix = `active-session-${sanitizeSessionKeyPart(resolvedAgentId)}-`;
             const liveMatches: Array<{ sid?: string; skey: string; pid: number }> = [];
             const seenKeys = new Set<string>();
@@ -926,6 +951,156 @@ export function minniHome(): string {
   return fromEnv ? expandTilde(fromEnv) : path.join(os.homedir(), ".minni");
 }
 
+const _AGENT_CANONICAL_ALIASES: Record<string, string> = {
+  claudecode: "claude-code",
+  claude: "claude-code",
+  "claude-desktop": "claude-code",
+  grok: "grok-build",
+  antigravity: "gemini",
+  agy: "gemini",
+  "gemini-cli": "gemini",
+  kilo: "kilocode",
+};
+
+const _AGENT_UNINSTALLED_FAMILIES: Record<string, string[]> = {
+  "claude-code": ["claude-code", "claudecode", "claude"],
+  "grok-build": ["grok-build", "grok"],
+  gemini: ["gemini", "antigravity", "agy"],
+  kilocode: ["kilocode", "kilo"],
+};
+
+const _VAULT_DIR_TO_AGENT: Record<string, string> = {
+  "claudecode-vault": "claude-code",
+  "claude-science-vault": "claude-science",
+  "codex-vault": "codex",
+  "cursor-vault": "cursor",
+  "gemini-vault": "gemini",
+  "grok-build-vault": "grok-build",
+  "kilocode-vault": "kilocode",
+  "devin-vault": "devin",
+  "muse-vault": "muse",
+};
+
+const _REINSTALL_PLATFORM_HINTS: Record<string, string> = {
+  "claude-code": "claudecode",
+  "grok-build": "grok",
+  gemini: "antigravity",
+  kilocode: "kilo",
+  codex: "codex",
+  cursor: "cursor",
+  devin: "devin",
+  muse: "muse",
+};
+
+export function canonicalizePluginAgentId(agentId: string): string {
+  const norm = agentId.trim().toLowerCase();
+  if (!norm) return "";
+  return _AGENT_CANONICAL_ALIASES[norm] ?? norm;
+}
+
+export function agentIdForVaultDirName(dirName: string): string {
+  const trimmed = path.basename(dirName.trim());
+  if (!trimmed || trimmed === "vault" || trimmed === "unknown-vault") return "";
+  if (_VAULT_DIR_TO_AGENT[trimmed]) return _VAULT_DIR_TO_AGENT[trimmed];
+  if (trimmed.endsWith("-vault")) {
+    return canonicalizePluginAgentId(trimmed.slice(0, -"-vault".length));
+  }
+  return canonicalizePluginAgentId(trimmed);
+}
+
+export function reinstallPlatformForAgent(agentId: string): string {
+  const canonical = canonicalizePluginAgentId(agentId);
+  return _REINSTALL_PLATFORM_HINTS[canonical] ?? (canonical || agentId.trim().toLowerCase());
+}
+
+export function uninstalledAgentDenialMessage(agentId: string): string {
+  const norm = canonicalizePluginAgentId(agentId) || agentId.trim().toLowerCase() || "unknown-agent";
+  const platform = reinstallPlatformForAgent(norm);
+  return `agent '${norm}' is uninstalled; reinstall via 'minni wire ${platform}'`;
+}
+
+function expandUninstalledFamily(agentId: string, out: Set<string>): void {
+  const norm = agentId.trim().toLowerCase();
+  if (!norm) return;
+  const canonical = canonicalizePluginAgentId(norm);
+  out.add(norm);
+  out.add(canonical);
+  const fam = _AGENT_UNINSTALLED_FAMILIES[canonical];
+  if (fam) {
+    for (const member of fam) out.add(member);
+  }
+}
+
+export function readUninstalledAgentIds(homeDir?: string): Set<string> {
+  const home = homeDir ? expandTilde(homeDir) : minniHome();
+  const principalsDir = path.join(home, "principals");
+  const retired = new Set<string>();
+  if (!existsSync(principalsDir)) {
+    return retired;
+  }
+
+  for (const fname of ["local.json", "default.json", "operator.json", "main.json", ".uninstalled"]) {
+    const fpath = path.join(principalsDir, fname);
+    if (!existsSync(fpath)) continue;
+    try {
+      const rawText = readRegularFileTextSync(fpath);
+      if (rawText === undefined) continue;
+      const doc = JSON.parse(rawText) as Record<string, unknown>;
+      const list = doc?.uninstalled_agent_ids;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === "string") expandUninstalledFamily(item, retired);
+        }
+      }
+    } catch {
+      // Ignore corrupt/non-regular principal marker and check remaining files.
+    }
+  }
+
+  try {
+    for (const entry of readdirSync(principalsDir)) {
+      if (!entry.endsWith(".json")) continue;
+      if (entry === "local.json" || entry === "default.json" || entry === "operator.json" || entry === "main.json") {
+        continue;
+      }
+      const fpath = path.join(principalsDir, entry);
+      try {
+        const rawText = readRegularFileTextSync(fpath);
+        if (rawText === undefined) continue;
+        const doc = JSON.parse(rawText) as Record<string, unknown>;
+        if (doc?.status === "uninstalled") {
+          const aid = typeof doc.agent_id === "string" ? doc.agent_id : entry.slice(0, -".json".length);
+          expandUninstalledFamily(aid, retired);
+          expandUninstalledFamily(entry.slice(0, -".json".length), retired);
+          if (Array.isArray(doc.aliases)) {
+            for (const alias of doc.aliases) {
+              if (typeof alias === "string") expandUninstalledFamily(alias, retired);
+            }
+          }
+        }
+      } catch {
+        // Ignore single corrupt principal file.
+      }
+    }
+  } catch {
+    // Ignore unreadable principals directory.
+  }
+
+  return retired;
+}
+
+export function isAgentUninstalled(
+  agentId: string | undefined | null,
+  homeDir?: string,
+): boolean {
+  if (typeof agentId !== "string") return false;
+  const norm = agentId.trim().toLowerCase();
+  if (!norm || norm === "unknown-agent") return false;
+  const retired = readUninstalledAgentIds(homeDir);
+  if (retired.size === 0) return false;
+  return retired.has(norm) || retired.has(canonicalizePluginAgentId(norm));
+}
+
 export const DEFAULT_VAULT_PATH = expandTilde(
   process.env.MINNI_VAULT_PATH ??
     process.env.MINNI_CLAUDECODE_VAULT_PATH ??
@@ -941,6 +1116,8 @@ export function resolveActiveVaultPath(preferredVaultPath?: string): string {
     }
     const parent = path.dirname(expanded);
     for (const sub of ["claudecode-vault", "vault", "codex-vault"]) {
+      const owner = agentIdForVaultDirName(sub);
+      if (owner && isAgentUninstalled(owner, parent)) continue;
       const candidate = path.join(parent, sub);
       try {
         if (existsSync(candidate)) return candidate;
@@ -958,6 +1135,8 @@ export function resolveActiveVaultPath(preferredVaultPath?: string): string {
   }
   const home = minniHome();
   for (const sub of ["claudecode-vault", "vault", "codex-vault"]) {
+    const owner = agentIdForVaultDirName(sub);
+    if (owner && isAgentUninstalled(owner, home)) continue;
     const candidate = path.join(home, sub);
     try {
       if (existsSync(candidate)) return candidate;

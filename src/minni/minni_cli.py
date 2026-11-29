@@ -319,6 +319,15 @@ def cmd_status(args: argparse.Namespace) -> int:
                 if isinstance(s, dict)
             )
             print(f"  running_stale_servers: {pids_str}")
+    try:
+        from minni.principal import uninstalled_agent_ids
+        from minni.wire.wired import uninstalled_host_ids
+
+        u_agents = set(uninstalled_agent_ids(minni_home / "principals")) | set(uninstalled_host_ids())
+        if u_agents:
+            print(f"  Uninstalled agents: {', '.join(sorted(u_agents))}")
+    except Exception:
+        pass
     return 0
 
 
@@ -1701,6 +1710,31 @@ def cmd_activity(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    from minni.uninstall import format_uninstall_summary, run_uninstall
+
+    try:
+        report = run_uninstall(
+            args.target,
+            level=int(getattr(args, "level", 1) or 1),
+            purge_personal=bool(getattr(args, "purge_personal", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            archive=bool(getattr(args, "archive", False)),
+            force=bool(getattr(args, "force", False)),
+            all_hosts=bool(getattr(args, "all_hosts", False)),
+            socket_path=Path(args.socket).expanduser() if getattr(args, "socket", None) else None,
+        )
+    except ValueError as exc:
+        print(f"minni uninstall: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_uninstall_summary(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="minni",
@@ -1857,6 +1891,55 @@ def main(argv: list[str] | None = None) -> int:
     watch.add_argument("--interval", type=float, default=1.0,
                        help="poll interval in seconds (default: %(default)s)")
 
+    uninstall_p = sub.add_parser(
+        "uninstall",
+        help="detach a host surface (Level 1) or purge personal vault state (Level 2) "
+             "without deleting shared .db contributions",
+    )
+    uninstall_p.add_argument(
+        "target",
+        help="host or agent id (codex, claude-code, claude-desktop, cursor, "
+             "antigravity, gemini, kilocode, grok, devin, muse, ...)",
+    )
+    uninstall_p.add_argument(
+        "--purge-personal",
+        action="store_true",
+        help="Level 2: also delete personal <agent>-vault, identities/<agent>, "
+             "and personal DB vault/identity rows (keeps shared .db data intact)",
+    )
+    uninstall_p.add_argument(
+        "--level",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="uninstall depth: 1 (detach/retire identity) or 2 (same as --purge-personal)",
+    )
+    uninstall_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview all uninstall changes without modifying files or DB",
+    )
+    uninstall_p.add_argument(
+        "--archive",
+        action="store_true",
+        help="archive personal vault & identity before Level 2 deletion",
+    )
+    uninstall_p.add_argument(
+        "--force",
+        action="store_true",
+        help="allow Level 2 purge even if active non-terminal plans remain under wiki/plans/",
+    )
+    uninstall_p.add_argument(
+        "--all-hosts",
+        action="store_true",
+        help="detach all sibling hosts sharing this principal (e.g. claude-code + claude-desktop)",
+    )
+    uninstall_p.add_argument(
+        "--json",
+        action="store_true",
+        help="emit JSON uninstall report",
+    )
+
     args = parser.parse_args(argv)
     if args.socket is None:
         args.socket = str(_default_socket_path())
@@ -1879,7 +1962,8 @@ def main(argv: list[str] | None = None) -> int:
                 "recall": cmd_recall, "learn": cmd_learn, "activity": cmd_activity,
                 "map": cmd_map,
                 "wire": cmd_wire, "wire-adopt": cmd_wire_adopt,
-                "sync": cmd_sync, "watch": cmd_watch}
+                "sync": cmd_sync, "watch": cmd_watch,
+                "uninstall": cmd_uninstall}
     return dispatch[args.command](args)
 
 

@@ -234,6 +234,13 @@ def discover_inboxes(config) -> List[Path]:
     own = Path(getattr(config, "vault_path", os.path.join(home, "vault"))).expanduser() / "inbox"
     candidates.append(str(own))
 
+    try:
+        from minni.principal import uninstalled_agent_ids
+
+        retired = uninstalled_agent_ids(principals_dir=Path(home) / "principals")
+    except Exception:
+        retired = set()
+
     seen: set = set()
     out: List[Path] = []
     for c in candidates:
@@ -241,8 +248,15 @@ def discover_inboxes(config) -> List[Path]:
         if p in seen:
             continue
         seen.add(p)
-        if p.is_dir():
-            out.append(p)
+        if not p.is_dir():
+            continue
+        parent_name = p.parent.name
+        if parent_name.endswith("-vault"):
+            slug = parent_name[: -len("-vault")]
+            mapped = _VAULT_SLUG_TO_AGENT_ID.get(slug, slug)
+            if slug in retired or mapped in retired:
+                continue
+        out.append(p)
     return out
 
 

@@ -194,6 +194,18 @@ def iso_from_epoch(epoch: float) -> str:
 
 
 def known_agent_vaults() -> list[Path]:
+    from minni.principal import canonicalize_agent_id, is_agent_uninstalled
+    from minni.tools.author_principals import AGENT_VAULT_DIRS
+
+    vault_to_agent = {v: k for k, v in AGENT_VAULT_DIRS.items()}
+
+    def _is_uninstalled_vault(vault_path: Path) -> bool:
+        name = vault_path.name
+        if not name.endswith("-vault") or name == "vault":
+            return False
+        candidate = vault_to_agent.get(name) or canonicalize_agent_id(name[:-6])
+        return is_agent_uninstalled(candidate)
+
     vaults = []
     mapping_raw = os.environ.get("MINNI_AGENT_VAULTS", "")
     if mapping_raw:
@@ -208,7 +220,7 @@ def known_agent_vaults() -> list[Path]:
     root = Path(os.environ.get("MINNI_HOME", os.path.expanduser("~/.minni")))
     if root.exists():
         vaults.extend(root.glob("*-vault"))
-    return list(dict.fromkeys(vaults))
+    return [p for p in dict.fromkeys(vaults) if not _is_uninstalled_vault(p)]
 
 
 # SEC-014: caps for audit-log fields. Mirrors the TS helper in
@@ -430,6 +442,25 @@ def handle_daemon_handoff(params: dict, request_id: Any, context: HandoffContext
     # Use the stamped value for any attribution inside this handler (future G items
     # will thread the full EffectivePrincipal object).
     from_agent = principal.agent_id
+
+    from minni.principal import is_agent_uninstalled, make_capability_denied_error
+
+    if is_agent_uninstalled(from_agent):
+        return make_capability_denied_error(
+            "handoff",
+            "handoff_send",
+            request_id,
+            principal_id=from_agent,
+            deny_reason="agent_uninstalled",
+        )
+    if is_agent_uninstalled(to_agent) or is_agent_uninstalled(raw_to_agent):
+        return make_capability_denied_error(
+            "handoff",
+            "handoff_send",
+            request_id,
+            principal_id=to_agent,
+            deny_reason="agent_uninstalled",
+        )
 
     raw_packet = params.get("packet")
     if (

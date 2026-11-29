@@ -5,7 +5,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-import { expandTilde } from "./config.js";
+import { expandTilde, isAgentUninstalled, uninstalledAgentDenialMessage } from "./config.js";
 import { durabilityOf } from "./durability.js";
 import { asString, inboxPrincipalForVaultPath } from "./hook-utils.js";
 import { assessLearningQualityAsync, auditSafeTitle, flagsSensitiveMaterial } from "./policy.js";
@@ -982,6 +982,7 @@ export async function executeLearnPipeline(input: {
 }): Promise<{
   ok: boolean;
   status: string;
+  error?: string;
   quality?: LearningQualityReport;
   note?: VaultWriteResult;
   store?: JsonResult;
@@ -1003,7 +1004,25 @@ export async function executeLearnPipeline(input: {
     return { ok: false, status: "quality-blocked", quality };
   }
 
-  const effectivePrincipal = agentId ?? inboxPrincipalForVaultPath(vaultPath) ?? "codex";
+  const derivedAgent = (agentId ?? inboxPrincipalForVaultPath(vaultPath))?.trim();
+  if (!derivedAgent || derivedAgent === "unknown-agent") {
+    return {
+      ok: false,
+      status: "identity-missing-failed",
+      error: "missing agent identity; pass explicit agentId or use an agent vault path",
+    };
+  }
+  const vaultHome = path.basename(path.resolve(vaultPath)).endsWith("-vault")
+    ? path.dirname(path.resolve(vaultPath))
+    : undefined;
+  if (isAgentUninstalled(derivedAgent, vaultHome) || isAgentUninstalled(derivedAgent)) {
+    return {
+      ok: false,
+      status: "agent-uninstalled",
+      error: uninstalledAgentDenialMessage(derivedAgent),
+    };
+  }
+  const effectivePrincipal = derivedAgent;
 
   // 2. Durability + session status chatter + optional Stage-2 triage gate
   const dur = durabilityOf({
@@ -1138,6 +1157,17 @@ export async function harvestTranscriptDelta(
     return { harvested: false, learnings: [], reason: "no_transcript_path" };
   }
 
+  const candidateAgent = (config.agentId ?? inboxPrincipalForVaultPath(config.vaultPath))?.trim();
+  const vaultHome = path.basename(path.resolve(config.vaultPath)).endsWith("-vault")
+    ? path.dirname(path.resolve(config.vaultPath))
+    : undefined;
+  if (
+    candidateAgent &&
+    (isAgentUninstalled(candidateAgent, vaultHome) || isAgentUninstalled(candidateAgent))
+  ) {
+    return { harvested: false, learnings: [], reason: "agent-uninstalled" };
+  }
+
   const state = await readJevHarvestState(config.vaultPath);
   const currentOffset = state.cursors[transcriptPath] ?? 0;
 
@@ -1187,6 +1217,8 @@ export async function harvestTranscriptDelta(
     if (!learnRes.ok) {
       if (learnRes.status === "quality-blocked") {
         blockedReason = "quality-blocked";
+      } else if (learnRes.status === "agent-uninstalled") {
+        blockedReason = "agent-uninstalled";
       }
       continue;
     }

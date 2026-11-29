@@ -106,8 +106,9 @@ class EffectivePrincipal:
     # an operator opts in explicitly or not at all.
     auto_accept_own: bool = False
     # Why the resolver default-denied this stamp (None for capable principals):
-    # "unknown_identity"  — supplied non-reserved id with no principals/<id>.json
-    # "reserved_agent_id" — wire claim of an operator-reserved id ("main"/"operator")
+    # "unknown_identity"   — supplied non-reserved id with no principals/<id>.json
+    # "reserved_agent_id"  — wire claim of an operator-reserved id ("main"/"operator")
+    # "agent_uninstalled"  — agent was explicitly uninstalled via `minni uninstall`
     # Diagnostic only: it lets the dispatch capability gate report WHY the deny
     # happened without re-deriving; it never grants anything (issue #121).
     deny_reason: Optional[str] = None
@@ -336,6 +337,12 @@ def from_operator_config(
     raw = _load_raw_principal_file(principal_name, d, strict=strict)
     if raw is None:
         return None
+    if principal_name not in CANONICAL_PRINCIPAL_NAMES:
+        aid = validate_agent_id(str(raw.get("agent_id") or raw.get("id") or principal_name))
+        if raw.get("status") == "uninstalled" or is_agent_uninstalled(aid, principals_dir=d):
+            return _default_deny_principal(
+                aid, transport=transport, deny_reason="agent_uninstalled"
+            )
     return _principal_from_raw(raw, transport=transport, principals_dir=d)
 
 
@@ -465,6 +472,167 @@ _STATIC_AGENT_ID_ALIASES: dict[str, str] = {
     "antigravity": "gemini",
     "agy": "gemini",
 }
+
+_UNINSTALLED_FAMILY_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "claude-code": ("claudecode",),
+    "claudecode": ("claude-code",),
+    "gemini": ("antigravity", "agy"),
+    "antigravity": ("gemini", "agy"),
+    "agy": ("gemini", "antigravity"),
+    "grok-build": ("grok",),
+    "grok": ("grok-build",),
+    "kilocode": ("kilo",),
+    "kilo": ("kilocode",),
+}
+
+_REINSTALL_PLATFORM_HINTS: dict[str, str] = {
+    "claude-code": "claude-code",
+    "claudecode": "claude-code",
+    "claude-desktop": "claude-desktop",
+    "gemini": "gemini",
+    "antigravity": "gemini",
+    "agy": "gemini",
+    "grok-build": "grok",
+    "grok": "grok",
+    "kilocode": "kilo",
+    "kilo": "kilo",
+    "codex": "codex",
+    "cursor": "cursor",
+    "devin": "devin",
+    "muse": "muse",
+}
+
+_UNINSTALLED_MARKER_FILENAME = ".uninstalled"
+
+
+def reinstall_platform_hint(agent_id: str) -> str:
+    """Return the `minni wire <platform>` target for reinstalling `agent_id`."""
+    norm = str(agent_id or "").strip().lower()
+    return _REINSTALL_PLATFORM_HINTS.get(norm, norm or "<platform>")
+
+
+def uninstalled_denial_message(agent_id: str) -> str:
+    """Standard fail-loud error telling callers why an uninstalled agent failed and how to reinstall."""
+    norm = str(agent_id or "").strip() or "unknown"
+    return (
+        f"agent '{norm}' is uninstalled; reinstall via "
+        f"'minni wire {reinstall_platform_hint(norm)}'"
+    )
+
+
+def _principals_uninstalled_sig(d: Path) -> tuple[tuple[str, int, int], ...]:
+    sig: list[tuple[str, int, int]] = []
+    if not d.is_dir():
+        return ()
+    for name in CANONICAL_PRINCIPAL_NAMES:
+        p = d / f"{name}.json"
+        if p.is_file() and not p.is_symlink():
+            try:
+                st = p.stat()
+                sig.append((p.name, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                pass
+    for p in sorted(d.glob("*.json")):
+        if p.stem in CANONICAL_PRINCIPAL_NAMES or p.is_symlink() or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+            sig.append((p.name, int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            pass
+    marker = d / _UNINSTALLED_MARKER_FILENAME
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            st = marker.stat()
+            sig.append((marker.name, int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            pass
+    return tuple(sig)
+
+
+def _expand_uninstalled_family(agent_id: str, found: set[str]) -> None:
+    norm = str(agent_id or "").strip().lower()
+    if not norm:
+        return
+    try:
+        validate_agent_id(norm)
+    except ValueError:
+        return
+    found.add(norm)
+    for syn in _UNINSTALLED_FAMILY_SYNONYMS.get(norm, ()):
+        found.add(syn)
+    mapped = _STATIC_AGENT_ID_ALIASES.get(norm)
+    if mapped:
+        found.add(mapped)
+        for syn in _UNINSTALLED_FAMILY_SYNONYMS.get(mapped, ()):
+            found.add(syn)
+
+
+@lru_cache(maxsize=64)
+def _uninstalled_agent_ids_cached(
+    principals_dir: str,
+    sig: tuple[tuple[str, int, int], ...],
+) -> frozenset[str]:
+    del sig
+    d = Path(principals_dir)
+    found: set[str] = set()
+    if not d.is_dir():
+        return frozenset()
+    for name in CANONICAL_PRINCIPAL_NAMES:
+        raw = _load_raw_principal_file(name, d, strict=False)
+        if not isinstance(raw, dict):
+            continue
+        raw_uninstalled = raw.get("uninstalled_agent_ids")
+        if isinstance(raw_uninstalled, list):
+            for item in raw_uninstalled:
+                _expand_uninstalled_family(str(item), found)
+    for stem, raw in _iter_principal_files(d, strict=False):
+        if stem in CANONICAL_PRINCIPAL_NAMES or not isinstance(raw, dict):
+            continue
+        if raw.get("status") == "uninstalled":
+            aid = str(raw.get("agent_id") or raw.get("id") or stem).strip()
+            _expand_uninstalled_family(aid, found)
+            _expand_uninstalled_family(stem, found)
+            for alias in _principal_aliases(raw):
+                _expand_uninstalled_family(alias, found)
+    marker = d / _UNINSTALLED_MARKER_FILENAME
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            raw_marker = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(raw_marker, dict):
+                items = raw_marker.get("uninstalled_agent_ids")
+                if isinstance(items, list):
+                    for item in items:
+                        _expand_uninstalled_family(str(item), found)
+        except Exception:
+            pass
+    return frozenset(found)
+
+
+def uninstalled_agent_ids(principals_dir: Optional[Path] = None) -> set[str]:
+    """Return all canonical agent IDs (and synonyms) explicitly marked uninstalled."""
+    d = principals_dir or PRINCIPALS_DIR
+    return set(_uninstalled_agent_ids_cached(str(d), _principals_uninstalled_sig(d)))
+
+
+def is_agent_uninstalled(
+    agent_id: str,
+    *,
+    principals_dir: Optional[Path] = None,
+) -> bool:
+    """Return True if `agent_id` (or its canonical target) is marked uninstalled."""
+    norm = str(agent_id or "").strip().lower()
+    if not norm:
+        return False
+    d = principals_dir or PRINCIPALS_DIR
+    retired = _uninstalled_agent_ids_cached(str(d), _principals_uninstalled_sig(d))
+    if norm in retired:
+        return True
+    try:
+        canonical = _canonicalize_agent_id_cached(validate_agent_id(norm), str(d))
+    except ValueError:
+        return False
+    return canonical in retired
 
 
 def _iter_principal_files(d: Path, *, strict: bool):
@@ -604,6 +772,7 @@ def clear_principal_caches() -> None:
     _agent_scope_for_cached.cache_clear()
     _canonicalize_agent_id_cached.cache_clear()
     _handoff_aliases_for_cached.cache_clear()
+    _uninstalled_agent_ids_cached.cache_clear()
 
 
 agent_scope_for.cache_clear = clear_principal_caches  # type: ignore[attr-defined]
@@ -723,6 +892,18 @@ def _stamp_effective_principal(
             if supplied in aliases:
                 return stamped
         raise IdentityMismatchError(supplied, stamped.agent_id)
+
+    if is_agent_uninstalled(supplied, principals_dir=d):
+        return _default_deny_principal(
+            supplied, transport=transport, deny_reason="agent_uninstalled"
+        )
+    canonical_supplied = canonicalize_agent_id(supplied, principals_dir=d)
+    if canonical_supplied != supplied and is_agent_uninstalled(
+        canonical_supplied, principals_dir=d
+    ):
+        return _default_deny_principal(
+            canonical_supplied, transport=transport, deny_reason="agent_uninstalled"
+        )
 
     agent_file_principal = from_operator_config(
         supplied, principals_dir=d, transport=transport, strict=True
@@ -1240,11 +1421,18 @@ def make_capability_denied_error(
     request_id: Any = None,
     *,
     principal_id: Optional[str] = None,
+    deny_reason: Optional[str] = None,
 ) -> dict:
     """Return JSON-RPC -32004 for a missing stamped-principal capability."""
-    msg = f"capability_denied: {capability!r} required for {method!r}"
-    if principal_id:
-        msg += f" (principal={principal_id!r})"
+    if deny_reason == "agent_uninstalled" and principal_id:
+        msg = (
+            f"capability_denied: {uninstalled_denial_message(principal_id)} "
+            f"(capability={capability!r}, method={method!r})"
+        )
+    else:
+        msg = f"capability_denied: {capability!r} required for {method!r}"
+        if principal_id:
+            msg += f" (principal={principal_id!r})"
     try:
         from minni.minnid import _make_error  # type: ignore
 
@@ -1255,3 +1443,368 @@ def make_capability_denied_error(
             "id": request_id,
             "error": {"code": -32004, "message": msg},
         }
+
+
+def _write_principal_json_0600(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except Exception:
+        pass
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def _resolve_target_principals_dir(
+    principals_dir: Optional[Path] = None,
+    minni_home: Optional[Path] = None,
+) -> Path:
+    if principals_dir is not None:
+        return Path(principals_dir).expanduser()
+    if minni_home is not None:
+        return Path(minni_home).expanduser() / "principals"
+    if os.environ.get("MINNI_HOME"):
+        return _minni_home() / "principals"
+    return PRINCIPALS_DIR
+
+
+def _uninstall_family_set(agent_id: str) -> set[str]:
+    found: set[str] = set()
+    _expand_uninstalled_family(agent_id, found)
+    return found
+
+
+def retire_agent_principal(
+    agent_id: str,
+    *,
+    principals_dir: Optional[Path] = None,
+    minni_home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Lock out `agent_id` in principals config without touching historical shared DB data."""
+    norm = validate_agent_id(str(agent_id).strip().lower())
+    if norm in OPERATOR_RESERVED_AGENT_IDS or norm in ("local", "default"):
+        raise ValueError(f"cannot uninstall reserved operator principal {norm!r}")
+    d = _resolve_target_principals_dir(principals_dir=principals_dir, minni_home=minni_home)
+    canonical = canonicalize_agent_id(norm, principals_dir=d)
+    if canonical in OPERATOR_RESERVED_AGENT_IDS or canonical in ("local", "default"):
+        raise ValueError(f"cannot uninstall reserved operator principal {canonical!r}")
+
+    family = _uninstall_family_set(canonical) | _uninstall_family_set(norm)
+    updated_files: list[str] = []
+
+    wrote_operator_file = False
+    for name in CANONICAL_PRINCIPAL_NAMES:
+        path = d / f"{name}.json"
+        if not path.is_file() or path.is_symlink():
+            continue
+        raw = _load_raw_principal_file(name, d, strict=False)
+        if not isinstance(raw, dict):
+            continue
+        doc = dict(raw)
+        existing_uninstalled = [
+            str(x).strip().lower()
+            for x in (doc.get("uninstalled_agent_ids") or [])
+            if str(x).strip()
+        ]
+        if canonical not in existing_uninstalled:
+            existing_uninstalled.append(canonical)
+        doc["uninstalled_agent_ids"] = sorted(dict.fromkeys(existing_uninstalled))
+        if isinstance(doc.get("platform_agent_ids"), list):
+            kept_platform = [
+                x for x in doc["platform_agent_ids"] if str(x).strip().lower() not in family
+            ]
+            removed_platform = [
+                str(x).strip()
+                for x in doc["platform_agent_ids"]
+                if str(x).strip().lower() in family
+            ]
+            doc["platform_agent_ids"] = kept_platform
+            if removed_platform:
+                prior_map = dict(doc.get("_uninstalled_platform_agent_ids") or {})
+                prior_map[canonical] = removed_platform
+                doc["_uninstalled_platform_agent_ids"] = prior_map
+        if isinstance(doc.get("legacy_agent_ids"), list):
+            doc["legacy_agent_ids"] = [
+                x for x in doc["legacy_agent_ids"] if str(x).strip().lower() not in family
+            ]
+        if isinstance(doc.get("aliases"), list):
+            doc["aliases"] = [
+                x for x in doc["aliases"] if str(x).strip().lower() not in family
+            ]
+        wrote_operator_file = True
+        updated_files.append(str(path))
+        if not dry_run:
+            _write_principal_json_0600(path, doc)
+
+    for stem in sorted(dict.fromkeys([canonical, norm])):
+        agent_path = d / f"{stem}.json"
+        if agent_path.is_file() and not agent_path.is_symlink():
+            raw_agent = _load_raw_principal_file(stem, d, strict=False)
+            if isinstance(raw_agent, dict):
+                doc = dict(raw_agent)
+                if doc.get("status") != "uninstalled" and not isinstance(
+                    doc.get("_uninstalled_restore"), dict
+                ):
+                    stash: dict[str, Any] = {}
+                    for key in ("capabilities", "allowed_vault_roots", "auto_accept_own"):
+                        if key in doc:
+                            stash[key] = doc[key]
+                    doc["_uninstalled_restore"] = stash
+                doc["status"] = "uninstalled"
+                doc["capabilities"] = []
+                doc["allowed_vault_roots"] = [PLATFORM_NO_ROOTS_SENTINEL]
+                doc["auto_accept_own"] = False
+                updated_files.append(str(agent_path))
+                if not dry_run:
+                    _write_principal_json_0600(agent_path, doc)
+
+    if not wrote_operator_file:
+        # Non-strict / single-file layout without canonical operator JSON: record in non-.json state
+        # file so _has_any_principal_files() strict-mode detection stays unchanged.
+        marker = d / _UNINSTALLED_MARKER_FILENAME
+        existing_marker: dict[str, Any] = {"uninstalled_agent_ids": []}
+        if marker.is_file() and not marker.is_symlink():
+            try:
+                loaded = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing_marker = loaded
+            except Exception:
+                pass
+        items = [
+            str(x).strip().lower()
+            for x in (existing_marker.get("uninstalled_agent_ids") or [])
+            if str(x).strip()
+        ]
+        if canonical not in items:
+            items.append(canonical)
+        existing_marker["uninstalled_agent_ids"] = sorted(dict.fromkeys(items))
+        updated_files.append(str(marker))
+        if not dry_run:
+            _write_principal_json_0600(marker, existing_marker)
+
+    if not dry_run:
+        clear_principal_caches()
+
+    return {
+        "agent_id": canonical,
+        "updated_files": updated_files,
+        "dry_run": dry_run,
+    }
+
+
+def reinstate_agent_principal(
+    agent_id: str,
+    *,
+    principals_dir: Optional[Path] = None,
+    minni_home: Optional[Path] = None,
+    author_missing: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Clear `agent_id` lockout from principals config and restore its per-agent template if needed."""
+    norm = validate_agent_id(str(agent_id).strip().lower())
+    d = _resolve_target_principals_dir(principals_dir=principals_dir, minni_home=minni_home)
+    canonical = canonicalize_agent_id(norm, principals_dir=d)
+    family = _uninstall_family_set(canonical) | _uninstall_family_set(norm)
+    updated_files: list[str] = []
+
+    for name in CANONICAL_PRINCIPAL_NAMES:
+        path = d / f"{name}.json"
+        if not path.is_file() or path.is_symlink():
+            continue
+        raw = _load_raw_principal_file(name, d, strict=False)
+        if not isinstance(raw, dict):
+            continue
+        doc = dict(raw)
+        changed = False
+        raw_uninstalled = doc.get("uninstalled_agent_ids")
+        if isinstance(raw_uninstalled, list):
+            kept = [x for x in raw_uninstalled if str(x).strip().lower() not in family]
+            if len(kept) != len(raw_uninstalled):
+                doc["uninstalled_agent_ids"] = kept
+                changed = True
+        saved_map = doc.get("_uninstalled_platform_agent_ids")
+        restored_ids: list[str] = []
+        if isinstance(saved_map, dict):
+            saved_map = dict(saved_map)
+            for key in list(saved_map.keys()):
+                if str(key).strip().lower() in family:
+                    vals = saved_map.pop(key)
+                    if isinstance(vals, list):
+                        restored_ids.extend(str(v) for v in vals if str(v).strip())
+                    changed = True
+            if saved_map:
+                doc["_uninstalled_platform_agent_ids"] = saved_map
+            else:
+                doc.pop("_uninstalled_platform_agent_ids", None)
+        if isinstance(doc.get("platform_agent_ids"), list):
+            cur = [str(x) for x in doc["platform_agent_ids"]]
+            to_add = restored_ids if restored_ids else [canonical]
+            for item in to_add:
+                if item not in cur:
+                    cur.append(item)
+                    changed = True
+            doc["platform_agent_ids"] = cur
+        if changed:
+            updated_files.append(str(path))
+            if not dry_run:
+                _write_principal_json_0600(path, doc)
+
+    marker = d / _UNINSTALLED_MARKER_FILENAME
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            raw_marker = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            raw_marker = None
+        if isinstance(raw_marker, dict) and isinstance(raw_marker.get("uninstalled_agent_ids"), list):
+            kept = [
+                x for x in raw_marker["uninstalled_agent_ids"]
+                if str(x).strip().lower() not in family
+            ]
+            if len(kept) != len(raw_marker["uninstalled_agent_ids"]):
+                updated_files.append(str(marker))
+                if not dry_run:
+                    if kept:
+                        _write_principal_json_0600(
+                            marker, {"uninstalled_agent_ids": kept}
+                        )
+                    else:
+                        marker.unlink(missing_ok=True)
+
+    resolved_home = Path(minni_home).expanduser() if minni_home is not None else d.parent
+    needs_template = False
+    for stem in sorted(dict.fromkeys([canonical, norm])):
+        agent_path = d / f"{stem}.json"
+        if agent_path.is_file() and not agent_path.is_symlink():
+            raw_agent = _load_raw_principal_file(stem, d, strict=False)
+            if isinstance(raw_agent, dict) and raw_agent.get("status") == "uninstalled":
+                stash = raw_agent.get("_uninstalled_restore")
+                if isinstance(stash, dict):
+                    doc = dict(raw_agent)
+                    doc.pop("status", None)
+                    doc.pop("_uninstalled_restore", None)
+                    for key in ("capabilities", "allowed_vault_roots", "auto_accept_own"):
+                        if key in stash:
+                            doc[key] = stash[key]
+                    updated_files.append(str(agent_path))
+                    if not dry_run:
+                        _write_principal_json_0600(agent_path, doc)
+                else:
+                    from minni.tools.author_principals import AGENT_VAULT_DIRS
+
+                    if stem in AGENT_VAULT_DIRS:
+                        needs_template = True
+                    else:
+                        doc = dict(raw_agent)
+                        doc.pop("status", None)
+                        doc["capabilities"] = ["read", "write"]
+                        doc["allowed_vault_roots"] = [str(resolved_home / f"{stem}-vault")]
+                        updated_files.append(str(agent_path))
+                        if not dry_run:
+                            _write_principal_json_0600(agent_path, doc)
+
+    agent_path = d / f"{canonical}.json"
+    if not needs_template and not agent_path.is_file() and author_missing and _has_any_principal_files(d):
+        # If strict mode has per-agent principal files (e.g. codex.json) and not only local.json,
+        # ensure canonical gets templated back if it's in AGENT_VAULT_DIRS.
+        has_local_only = any((d / f"{n}.json").is_file() for n in CANONICAL_PRINCIPAL_NAMES)
+        has_per_agent = any(
+            p.is_file() and p.stem not in CANONICAL_PRINCIPAL_NAMES
+            for p in d.glob("*.json")
+        )
+        if has_per_agent or not has_local_only:
+            needs_template = True
+
+    if needs_template:
+        from minni.tools.author_principals import AGENT_VAULT_DIRS, author_principals
+
+        if canonical in AGENT_VAULT_DIRS:
+            authored = author_principals(
+                minni_home=resolved_home,
+                principals_dir=d,
+                agent_ids=[canonical],
+                include_uninstalled=True,
+                apply=not dry_run,
+            )
+            if authored:
+                updated_files.append(authored[0]["path"])
+
+    if not dry_run:
+        clear_principal_caches()
+
+    return {
+        "agent_id": canonical,
+        "updated_files": updated_files,
+        "changed": bool(updated_files),
+        "dry_run": dry_run,
+    }
+
+
+def strip_vault_root_from_principals(
+    vault_paths: list[Path],
+    *,
+    principals_dir: Optional[Path] = None,
+    minni_home: Optional[Path] = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Remove purged personal `vault_paths` from sibling principals' `allowed_vault_roots`."""
+    d = _resolve_target_principals_dir(principals_dir=principals_dir, minni_home=minni_home)
+    if not d.is_dir() or not vault_paths:
+        return []
+    targets = {str(Path(p).expanduser().resolve()) for p in vault_paths}
+    target_names = {Path(p).name for p in vault_paths}
+    touched: list[str] = []
+
+    def _keep_root(raw_root: Any) -> bool:
+        s = str(raw_root or "").strip()
+        if not s:
+            return False
+        try:
+            rp = Path(s).expanduser().resolve()
+            if str(rp) in targets:
+                return False
+            if rp.name in target_names and any(rp == t or rp.is_relative_to(t) for t in (Path(x) for x in targets)):
+                return False
+        except Exception:
+            pass
+        return True
+
+    for p in sorted(d.glob("*.json")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        raw = _load_raw_principal_file(p.stem, d, strict=False)
+        if not isinstance(raw, dict):
+            continue
+        doc = dict(raw)
+        changed = False
+        if isinstance(doc.get("allowed_vault_roots"), list):
+            kept = [r for r in doc["allowed_vault_roots"] if _keep_root(r)]
+            if len(kept) != len(doc["allowed_vault_roots"]):
+                doc["allowed_vault_roots"] = kept
+                changed = True
+        if isinstance(doc.get("platform_agent_vault_roots"), dict):
+            new_map = {}
+            for k, v in doc["platform_agent_vault_roots"].items():
+                if isinstance(v, list):
+                    kept = [r for r in v if _keep_root(r)]
+                    if len(kept) != len(v):
+                        changed = True
+                    new_map[k] = kept
+                else:
+                    new_map[k] = v
+            doc["platform_agent_vault_roots"] = new_map
+        if changed:
+            touched.append(str(p))
+            if not dry_run:
+                _write_principal_json_0600(p, doc)
+    if touched and not dry_run:
+        clear_principal_caches()
+    return touched
